@@ -1,7 +1,7 @@
 services:
-  media_manager:
-    image: ghcr.io/bbareth/media_manager:latest
-    container_name: media_manager
+  tailor:
+    image: ghcr.io/bbareth/tailor:latest
+    container_name: tailor
     ports:
       # Bind to all interfaces only if you trust everything that can reach this
       # host — there is no authentication. To keep it local, use "127.0.0.1:8080:8080".
@@ -10,24 +10,32 @@ services:
       # How long (seconds) downloaded/converted files live before auto-deletion.
       # Default is one day. Lower it to keep less on disk.
       MEDIA_RETENTION_SECS: "86400"
+      # How many conversions/compressions run at once; the rest wait their turn.
+      MEDIA_MAX_JOBS: "1"
       PORT: "8080"
+    # GPU encoding (Intel or AMD): uncomment both blocks. group_add must be the
+    # group that owns the device on the host:  stat -c %g /dev/dri/renderD128
+    # devices:
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
+    # group_add:
+    #   - "992"
     volumes:
       # Transient working storage. Files here are auto-deleted after the
       # retention window, so it does not need backups.
       #
       # Option A (default): a Docker named volume. Lives under
       # /var/lib/docker/volumes on the host — make sure THAT disk has space.
-      - media_data:/data
+      - tailor_data:/data
       #
       # Option B: bind-mount a directory on a disk with plenty of free space.
       # Recommended when the Docker root disk is small. Comment out the line
       # above, uncomment the one below, and create the folder first.
-      # - /srv/media_manager_data:/data
+      # - /srv/tailor_data:/data
       #
       # The container runs as uid 10001, so a bind-mounted directory has to be
-      # writable by it:  sudo chown -R 10001:10001 /srv/media_manager_data
+      # writable by it:  sudo chown -R 10001:10001 /srv/tailor_data
     # The image ships its own HEALTHCHECK; no need to repeat it here.
     restart: unless-stopped
 
 volumes:
-  media_data:
+  tailor_data:

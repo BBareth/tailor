@@ -1,8 +1,13 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
+
+use crate::hw::Accel;
 
 /// What kind of work a job represents.
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -59,15 +64,72 @@ pub struct AppState {
     pub data_dir: PathBuf,
     /// How long finished/abandoned files live before cleanup deletes them.
     pub retention_secs: i64,
+    /// The video encoder: the GPU when one answered at startup, else x264.
+    pub accel: Arc<Accel>,
+    /// Conversions and compressions take a permit, so a batch runs one (or
+    /// `MEDIA_MAX_JOBS`) at a time: the first file is ready sooner, and a pile
+    /// of uploads cannot starve the machine. Downloads are network-bound and
+    /// do not wait for it.
+    encode_slots: Arc<Semaphore>,
+    pub max_jobs: usize,
+    /// The background task of every job still working, so deleting a job can
+    /// stop it.
+    tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
 }
 
 impl AppState {
-    pub fn new(data_dir: PathBuf, retention_secs: i64) -> Self {
+    pub fn new(data_dir: PathBuf, retention_secs: i64, accel: Accel, max_jobs: usize) -> Self {
+        let max_jobs = max_jobs.max(1);
         Self {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
             retention_secs,
+            accel: Arc::new(accel),
+            encode_slots: Arc::new(Semaphore::new(max_jobs)),
+            max_jobs,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn tasks(&self) -> MutexGuard<'_, HashMap<String, AbortHandle>> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs a job's work in the background where [`AppState::cancel`] can
+    /// reach it. Aborting the task drops the ffmpeg or yt-dlp child it is
+    /// waiting on, which kills the process (`kill_on_drop`), and drops its
+    /// encode permit, so the next queued job starts at once.
+    pub fn spawn_job<F>(&self, id: &str, work: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let tasks = Arc::clone(&self.tasks);
+        let key = id.to_string();
+        // Held across the spawn so a job that finishes at once cannot remove
+        // its entry before it has been added.
+        let mut map = self.tasks();
+        let handle = tokio::spawn(async move {
+            work.await;
+            tasks.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        });
+        map.insert(id.to_string(), handle.abort_handle());
+    }
+
+    /// Stops a job's work if it is still running.
+    pub fn cancel(&self, id: &str) {
+        if let Some(handle) = self.tasks().remove(id) {
+            handle.abort();
+        }
+    }
+
+    /// Waits for an encode slot. The job stays "queued" until it has one.
+    pub async fn encode_permit(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.encode_slots)
+            .acquire_owned()
+            .await
+            .expect("the encode semaphore is never closed")
     }
 
     /// Take the lock, recovering it if a previous holder panicked.
@@ -78,7 +140,7 @@ impl AppState {
     /// sweep removes the row, and nothing is logged. The map holds plain data with no invariant a
     /// panic could have broken half-way, so carrying on with it is both safe and the only useful
     /// option — an unhelpful process is worse than a loud one.
-    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Job>> {
+    fn jobs(&self) -> MutexGuard<'_, HashMap<String, Job>> {
         self.jobs.lock().unwrap_or_else(|poisoned| {
             tracing::error!("job map lock was poisoned by an earlier panic; continuing with it");
             poisoned.into_inner()

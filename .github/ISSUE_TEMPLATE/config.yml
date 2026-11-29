@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/BBareth/media_manager/security/advisories/new
+    url: https://github.com/BBareth/tailor/security/advisories/new
     about: Please report security issues privately, not as a public issue. See SECURITY.md.
   - name: A site stopped working / download fails
     url: https://github.com/yt-dlp/yt-dlp/issues

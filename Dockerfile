@@ -26,13 +26,22 @@ FROM debian:bookworm-slim AS runtime
 # yt-dlp is installed from PyPI into an isolated venv and runs on real Python.
 # This avoids the fragile self-extraction the standalone PyInstaller binary does
 # at runtime (which fails on constrained /tmp with "decompression returned -1").
+#
+# The VAAPI drivers let a passed-through GPU encode (see "Hardware encoding" in
+# the README): Mesa for AMD, and Intel's media driver for Intel iGPUs and Arc.
+# Intel's needs the non-free component, which only exists for amd64.
 ARG YTDLP_VERSION=latest
-RUN apt-get update \
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
+        mesa-va-drivers \
         ca-certificates \
         python3 \
         python3-venv \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+         apt-get install -y --no-install-recommends intel-media-va-driver-non-free; \
+       fi \
     && python3 -m venv /opt/ytdlp \
     && /opt/ytdlp/bin/pip install --no-cache-dir --upgrade pip \
     && if [ "$YTDLP_VERSION" = "latest" ]; then \
@@ -43,9 +52,9 @@ RUN apt-get update \
     && ln -s /opt/ytdlp/bin/yt-dlp /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
 
-LABEL org.opencontainers.image.title="media_manager" \
-      org.opencontainers.image.description="Self-hosted download, transcode and size-targeted compression for media." \
-      org.opencontainers.image.source="https://github.com/BBareth/media_manager" \
+LABEL org.opencontainers.image.title="tailor" \
+      org.opencontainers.image.description="Self-hosted media downloads, conversion and compress-to-size, with GPU encoding." \
+      org.opencontainers.image.source="https://github.com/BBareth/tailor" \
       org.opencontainers.image.licenses="MIT"
 
 # Nothing here needs root, and this container spends its time feeding untrusted
@@ -55,12 +64,13 @@ RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
 WORKDIR /app
-COPY --from=backend /app/target/release/media_manager /app/media_manager
+COPY --from=backend /app/target/release/tailor /app/tailor
 COPY --from=frontend /app/frontend/dist /app/static
 
 ENV MEDIA_DATA_DIR=/data \
     MEDIA_STATIC_DIR=/app/static \
     MEDIA_RETENTION_SECS=86400 \
+    MEDIA_HWACCEL=auto \
     PORT=8080
 
 RUN mkdir -p /data && chown -R app:app /data /app
@@ -72,4 +82,4 @@ USER app
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["python3", "-c", "import os,sys,urllib.request; p=os.environ.get('PORT','8080'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/api/health', timeout=3).read()==b'ok' else 1)"]
 
-CMD ["/app/media_manager"]
+CMD ["/app/tailor"]

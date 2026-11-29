@@ -85,7 +85,7 @@ jobs:
         with:
           context: .
           load: true
-          tags: media_manager:ci
+          tags: tailor:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -94,11 +94,11 @@ jobs:
           set -euo pipefail
 
           # The tools the app shells out to must actually be in the image.
-          docker run --rm media_manager:ci yt-dlp --version
-          docker run --rm media_manager:ci ffmpeg -version | head -n 1
-          docker run --rm media_manager:ci ffprobe -version | head -n 1
+          docker run --rm tailor:ci yt-dlp --version
+          docker run --rm tailor:ci ffmpeg -version | head -n 1
+          docker run --rm tailor:ci ffprobe -version | head -n 1
 
-          docker run -d --name mm-ci -p 8080:8080 media_manager:ci
+          docker run -d --name tailor-ci -p 8080:8080 tailor:ci
 
           # Poll rather than sleep a fixed amount: fast when it is fast,
           # and it prints the container log if it never comes up.
@@ -109,11 +109,38 @@ jobs:
             fi
             if [ "$i" -eq 30 ]; then
               echo "::error::container did not become healthy in 30s"
-              docker logs mm-ci
+              docker logs tailor-ci
               exit 1
             fi
             sleep 1
           done
+
+          # No GPU on the runner: the startup probe must settle on x264.
+          curl -fsS http://localhost:8080/api/info | grep -q '"hardware":false'
+
+          # A real compression, end to end: the job must finish under its target.
+          docker exec tailor-ci ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=30 \
+            -f lavfi -i sine=f=440 -t 6 -c:v libx264 -crf 12 -c:a aac -shortest /tmp/clip.mp4
+          docker cp tailor-ci:/tmp/clip.mp4 clip.mp4
+          id=$(curl -fsS -F target_mb=1 -F file=@clip.mp4 http://localhost:8080/api/compress | jq -r .id)
+          for i in $(seq 1 120); do
+            job=$(curl -fsS "http://localhost:8080/api/jobs/$id")
+            status=$(jq -r .status <<< "$job")
+            [ "$status" = completed ] || [ "$status" = failed ] && break
+            sleep 1
+          done
+          echo "$job" | jq .
+          test "$status" = completed
+          test "$(jq -r .output_size <<< "$job")" -le 1048576
+
+          # And a conversion that only needs a remux: it must copy, not encode.
+          id=$(curl -fsS -F format=mkv -F file=@clip.mp4 http://localhost:8080/api/transcode | jq -r .id)
+          for i in $(seq 1 30); do
+            job=$(curl -fsS "http://localhost:8080/api/jobs/$id")
+            [ "$(jq -r .status <<< "$job")" = completed ] && break
+            sleep 1
+          done
+          jq -e '.status == "completed" and (.detail | endswith("copied"))' <<< "$job"
 
           # The SPA itself must be served, not just the API.
           curl -fsS http://localhost:8080/ | grep -qi '<div id="root">'
@@ -125,4 +152,4 @@ jobs:
             -d '{"url":"file:///etc/passwd","format":"mp4","quality":"best"}')
           test "$code" = "400" || { echo "::error::expected 400, got $code"; exit 1; }
 
-          docker rm -f mm-ci
+          docker rm -f tailor-ci
