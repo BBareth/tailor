@@ -21,3 +21,11 @@ export function timeAgo(unixSeconds: number): string {
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
 }
+
+/** 86400 -> "a day", 7200 -> "2 hours", 1800 -> "30 minutes". */
+export function formatSpan(seconds: number): string {
+  const plural = (n: number, unit: string) => (n === 1 ? `a ${unit}` : `${n} ${unit}s`);
+  if (seconds % 86400 === 0) return plural(seconds / 86400, "day");
+  if (seconds >= 3600) return plural(Math.round(seconds / 3600), "hour");
+  return plural(Math.max(1, Math.round(seconds / 60)), "minute");
+}

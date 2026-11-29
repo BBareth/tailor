@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+The project is now **tailor** (it was media_manager). The image moves to
+`ghcr.io/bbareth/tailor`; the old one stays at 0.1.1. Swap the image name to
+move over; the data volume carries across as it is.
+
+### Added
+
+- **Hardware encoding.** Pass an Intel or AMD GPU's render node into the
+  container and video encodes run on it through VAAPI: on a UHD 630,
+  compressing 30 s of 1440p60 to 1080p takes 4.6 s instead of 14.8 s at the
+  same quality, and re-encoding to MP4 7.7 s instead of 36.2 s. A test encode
+  at startup decides, a job the GPU cannot handle falls back to x264, and
+  `MEDIA_HWACCEL=off` turns it off. The image now carries the Intel and Mesa
+  VAAPI drivers.
+- **Conversions copy what already fits.** An H.264 MKV becomes an MP4 in
+  seconds, untouched, instead of being re-encoded; audio that suits the new
+  container is copied the same way. "Always re-encode" forces the old
+  behaviour.
+- **A job queue.** Conversions and compressions run one at a time
+  (`MEDIA_MAX_JOBS`), so the first file of a batch is ready sooner instead of
+  all of them crawling together. Downloads are not held up.
+- Deleting a running job stops it, and frees its slot for the next one.
+- Convert accepts several files at once, like Compress.
+- `GET /api/info` reports the version, the encoder in use, retention and the
+  job limit.
+
+### Changed
+
+- A new interface: one job list for everything, size presets for Compress,
+  format chips, upload progress, the encoder in the header, and light and dark
+  themes that follow the system. The tab is kept in the URL (`#compress`).
+- Image compression finds the best quality that fits with a binary search per
+  scale, trying the lowest quality first to skip scales that cannot fit: at
+  most four encodes per scale where it used to take up to seven.
+- WebM encodes use libvpx's `cpu-used 4`, several times faster than the
+  default with no visible difference at this quality.
+- Every source is probed once instead of up to three times.
+
 ## [0.1.1] - 2026-09-17
 
 ### Changed
@@ -54,6 +93,7 @@ First public release.
   directory must be writable by that uid —
   `sudo chown -R 10001:10001 <dir>`. Named volumes need nothing.
 
-[Unreleased]: https://github.com/BBareth/media_manager/compare/v0.1.1...HEAD
-[0.1.1]: https://github.com/BBareth/media_manager/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/BBareth/media_manager/releases/tag/v0.1.0
+[Unreleased]: https://github.com/BBareth/tailor/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/BBareth/tailor/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/BBareth/tailor/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/BBareth/tailor/releases/tag/v0.1.0

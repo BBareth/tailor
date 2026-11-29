@@ -32,6 +32,7 @@ fn sweep(state: &AppState) {
             .collect()
     };
     for id in &expired {
+        state.cancel(id);
         if let Some(job) = state.remove_job(id) {
             let _ = fs::remove_dir_all(&job.dir);
             tracing::info!(job = %id, "cleanup: removed expired job");

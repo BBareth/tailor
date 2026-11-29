@@ -11,10 +11,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::encode_plan::plan_encode;
+use crate::encode_plan::{plan_encode, EncodePlan};
+use crate::hw;
+use crate::probe::{parse_ffmpeg_time, probe};
 use crate::proc::run_with_progress;
 use crate::state::{AppState, Job, JobKind, JobStatus};
-use crate::transcode::{parse_ffmpeg_time, probe_audio_streams, probe_duration, probe_video_shape};
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif"];
 
@@ -26,13 +27,15 @@ const SIZE_MARGIN: f64 = 0.97;
 /// search gives up rather than a number to creep past.
 const MIN_VIDEO_BPS: f64 = 40_000.0;
 
-/// How many times pass 2 may run. The first attempt is the common case; the
-/// retries exist for sources where x264 overshoots its requested bitrate.
+/// How many times the final pass may run. The first attempt is the common
+/// case; the retries exist for sources where the encoder overshoots its
+/// requested bitrate.
 const MAX_PASS2_ATTEMPTS: usize = 3;
 
 /// POST /api/compress — multipart upload with a `target_mb` field and a
 /// `file`. Videos are re-encoded with a bitrate computed to land under the
-/// target (two-pass x264); images are searched down in quality/scale.
+/// target (on the GPU, or two-pass x264); images are searched for the best
+/// quality that fits.
 pub async fn start_compress(
     State(state): State<AppState>,
     mut multipart: Multipart,
@@ -177,31 +180,62 @@ pub async fn start_compress(
     state.insert_job(job.clone());
 
     if is_image {
-        tokio::spawn(compress_image(
-            state,
-            id,
+        let work = compress_image(
+            state.clone(),
+            id.clone(),
             source_path,
             output_path,
             output_name,
             target_bytes,
-        ));
+        );
+        state.spawn_job(&id, work);
     } else {
-        tokio::spawn(compress_video(
-            state,
-            id,
+        let work = compress_video(
+            state.clone(),
+            id.clone(),
             source_path,
             output_path,
             output_name,
             target_bytes,
             combine_audio,
-        ));
+        );
+        state.spawn_job(&id, work);
     }
 
     Ok(Json(job))
 }
 
-/// Two-pass x264 encode at a bitrate computed from the clip duration so the
-/// result lands just under the byte target.
+/// Everything an encode attempt needs to know about the job.
+struct VideoJob {
+    source: PathBuf,
+    output: PathBuf,
+    duration: f64,
+    plan: EncodePlan,
+    /// amix graph producing `[aout]`, when the audio tracks are being merged.
+    audio_filter: Option<String>,
+    audio_kbps: String,
+    target_bytes: u64,
+    video_bps: f64,
+}
+
+#[derive(Clone)]
+enum Encoder {
+    /// Single pass on the GPU; the size check below does the correcting.
+    Vaapi(PathBuf),
+    /// Two-pass x264: an analysis pass, then the real one.
+    X264,
+}
+
+enum EncodeError {
+    /// The GPU path failed before producing anything; x264 may still work.
+    Hardware(String),
+    /// Nothing will work; show this to the user.
+    Fatal(String),
+}
+
+/// Re-encode at a bitrate computed from the clip duration so the result lands
+/// just under the byte target: on the GPU when there is one, falling back to
+/// two-pass x264 when it cannot handle the source.
 async fn compress_video(
     state: AppState,
     id: String,
@@ -211,9 +245,11 @@ async fn compress_video(
     target_bytes: u64,
     combine_audio: bool,
 ) {
+    let _permit = state.encode_permit().await;
     state.update_job(&id, |j| j.status = JobStatus::Running);
 
-    let Some(duration) = probe_duration(&source).await.filter(|d| *d > 0.0) else {
+    let info = probe(&source).await.unwrap_or_default();
+    let Some(duration) = info.duration else {
         return fail(
             &state,
             &id,
@@ -223,19 +259,11 @@ async fn compress_video(
 
     // When asked, mix every audio stream into one track (e.g. ShadowPlay's
     // separate game/mic tracks). Only meaningful with 2+ audio streams.
-    let audio_streams = if combine_audio {
-        probe_audio_streams(&source).await
-    } else {
-        0
-    };
-    let audio_filter = if audio_streams >= 2 {
+    let audio_streams = if combine_audio { info.audio.len() } else { 0 };
+    let audio_filter = (audio_streams >= 2).then(|| {
         let labels: String = (0..audio_streams).map(|i| format!("[0:a:{i}]")).collect();
-        Some(format!(
-            "{labels}amix=inputs={audio_streams}:duration=longest:normalize=0[aout]"
-        ))
-    } else {
-        None
-    };
+        format!("{labels}amix=inputs={audio_streams}:duration=longest:normalize=0[aout]")
+    });
 
     let total_bps = (target_bytes as f64 * 8.0 * SIZE_MARGIN) / duration;
     // Give audio a slice of the budget appropriate to how tight it is.
@@ -247,187 +275,242 @@ async fn compress_video(
         64_000.0
     };
     let video_bps = (total_bps - audio_bps).max(MIN_VIDEO_BPS);
-    let video_kbps = format!("{}k", (video_bps / 1000.0) as u64);
-    let audio_kbps = format!("{}k", (audio_bps / 1000.0) as u64);
 
     // Decide what to encode before deciding how hard to work at it. Handing ffmpeg a 1440p60
     // source when the budget only stretches to 0.007 bits per pixel is both the slowest and the
     // ugliest option available; see encode_plan.rs for the measurements.
-    let (src_h, src_fps) = probe_video_shape(&source).await;
+    let (src_h, src_fps) = info
+        .video
+        .as_ref()
+        .map_or((None, None), |v| (v.height, v.fps));
     let plan = plan_encode(video_bps, src_h, src_fps);
-    let vf = plan.video_filter();
-    if let Some(ref f) = vf {
-        let note = f.clone();
-        state.update_job(&id, |j| {
-            j.detail = format!(
-                "{} · {}",
-                j.detail,
-                note.replace("scale=-2:", "").replace(",fps=", "p @ ")
-            )
-        });
+    if let Some(note) = plan.describe() {
+        state.update_job(&id, |j| j.detail = format!("{} · {note}", j.detail));
     }
-
-    let passlog = source.with_file_name("ffmpeg2pass");
-    let passlog_arg = passlog.to_string_lossy().to_string();
-
-    // Pass 1: analysis only, no audio, output discarded.
-    let mut pass1 = Command::new("ffmpeg");
-    pass1.arg("-y").arg("-i").arg(&source);
-    // Both passes must see the same frames, or pass 2's statistics describe a different video.
-    if let Some(ref f) = vf {
-        pass1.args(["-vf", f]);
-    }
-    pass1
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            plan.preset,
-            "-b:v",
-            &video_kbps,
-        ])
-        .args(["-pass", "1", "-passlogfile", &passlog_arg])
-        .args(["-an", "-f", "mp4", "-progress", "pipe:1", "-nostats"])
-        .arg("/dev/null");
-
-    let st = state.clone();
-    let jid = id.clone();
-    let r1 = run_with_progress(&mut pass1, |line| {
-        if let Some(v) = line.strip_prefix("out_time=") {
-            if let Some(cur) = parse_ffmpeg_time(v) {
-                let pct = ((cur / duration) * 40.0).clamp(0.0, 40.0) as f32;
-                st.update_job(&jid, |j| {
-                    if pct > j.progress {
-                        j.progress = pct
-                    }
-                });
-            }
-        }
-    })
-    .await;
-    match r1 {
-        Ok(r) if r.success => {}
-        Ok(r) => {
-            clear_passlog(&source);
-            return fail(&state, &id, pick_err(r.error_tail, "ffmpeg pass 1 failed"));
-        }
-        Err(e) => {
-            clear_passlog(&source);
-            return fail(&state, &id, format!("failed to run ffmpeg: {e}"));
-        }
-    }
-
-    // Pass 2, repeated if what comes out is still too big.
-    //
-    // x264 aims at the bitrate it is given but does not promise to hit it, and
-    // on a short clip it has few frames to converge over while the container
-    // overhead is proportionally large. SIZE_MARGIN alone does not cover that,
-    // and a size target is usually a hard upload limit — a file 4 % over is as
-    // rejected as one twice the size. So measure the result and encode again at
-    // a corrected bitrate. Only pass 2 repeats: the pass-1 log describes the
-    // source rather than the bitrate, which is the whole premise of multi-pass.
-    const BANDS: [(f32, f32); MAX_PASS2_ATTEMPTS] = [(40.0, 80.0), (80.0, 90.0), (90.0, 99.0)];
-
     let base_detail = state.get_job(&id).map(|j| j.detail).unwrap_or_default();
-    let mut attempt_bps = video_bps;
+
+    let job = VideoJob {
+        source: source.clone(),
+        output: output.clone(),
+        duration,
+        plan,
+        audio_filter,
+        audio_kbps: format!("{}k", (audio_bps / 1000.0) as u64),
+        target_bytes,
+        video_bps,
+    };
+
+    let mut result = Err(EncodeError::Hardware(String::new()));
+    if let Some(device) = state.accel.device() {
+        state.update_job(&id, |j| j.detail = format!("{base_detail} · GPU"));
+        result = encode_to_size(&state, &id, &job, Encoder::Vaapi(device.to_path_buf())).await;
+        if let Err(EncodeError::Hardware(ref why)) = result {
+            tracing::warn!(job = %id, error = %why, "GPU encode failed; retrying with x264");
+        }
+    }
+    if let Err(EncodeError::Hardware(_)) = result {
+        state.update_job(&id, |j| {
+            j.detail = format!("{base_detail} · CPU");
+            j.progress = 0.0;
+        });
+        result = encode_to_size(&state, &id, &job, Encoder::X264).await;
+    }
+    clear_passlog(&source);
+
+    match result {
+        Ok(()) => {
+            let _ = fs::remove_file(&source);
+            finish(&state, &id, output, output_name)
+        }
+        Err(EncodeError::Fatal(msg) | EncodeError::Hardware(msg)) => fail(&state, &id, msg),
+    }
+}
+
+/// Encodes, measures, and encodes again at a corrected bitrate while the file
+/// is still too big.
+///
+/// x264 aims at the bitrate it is given but does not promise to hit it, and on
+/// a short clip it has few frames to converge over while the container overhead
+/// is proportionally large; a GPU encoder is looser still. SIZE_MARGIN alone
+/// does not cover that, and a size target is usually a hard upload limit: a
+/// file 4 % over is as rejected as one twice the size. Only the final pass
+/// repeats; x264's pass-1 log describes the source rather than the bitrate,
+/// which is the whole premise of multi-pass.
+async fn encode_to_size(
+    state: &AppState,
+    id: &str,
+    job: &VideoJob,
+    encoder: Encoder,
+) -> Result<(), EncodeError> {
+    let bands: [(f32, f32); MAX_PASS2_ATTEMPTS] = match encoder {
+        Encoder::X264 => [(40.0, 80.0), (80.0, 90.0), (90.0, 99.0)],
+        Encoder::Vaapi(_) => [(0.0, 85.0), (85.0, 93.0), (93.0, 99.0)],
+    };
+
+    if let Encoder::X264 = encoder {
+        let mut pass1 = x264_analysis(job);
+        let r = run_with_progress(&mut pass1, progress(state, id, job.duration, 0.0, 40.0)).await;
+        match r {
+            Ok(r) if r.success => {}
+            Ok(r) => {
+                return Err(EncodeError::Fatal(pick_err(
+                    r.error_tail,
+                    "ffmpeg pass 1 failed",
+                )))
+            }
+            Err(e) => return Err(EncodeError::Fatal(format!("failed to run ffmpeg: {e}"))),
+        }
+    }
+
+    let base_detail = state.get_job(id).map(|j| j.detail).unwrap_or_default();
+    let mut attempt_bps = job.video_bps;
     let mut closest: Option<u64> = None;
 
-    for (attempt, (band_lo, band_hi)) in BANDS.iter().copied().enumerate() {
-        let video_kbps = format!("{}k", (attempt_bps / 1000.0) as u64);
-
-        let mut pass2 = Command::new("ffmpeg");
-        pass2.arg("-y").arg("-i").arg(&source);
-        // -vf and -filter_complex cannot both be given, so when the audio streams are being mixed
-        // the scaling has to move into the complex graph alongside them.
-        if let (Some(v), None) = (&vf, &audio_filter) {
-            pass2.args(["-vf", v]);
-        }
-        pass2
-            .args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                plan.preset,
-                "-b:v",
-                &video_kbps,
-            ])
-            .args(["-pass", "2", "-passlogfile", &passlog_arg]);
-        if let Some(ref filter) = audio_filter {
-            // Map the original video plus the single mixed-down audio track.
-            let graph = match &vf {
-                Some(v) => format!("[0:v:0]{v}[vout];{filter}"),
-                None => filter.clone(),
-            };
-            let vmap = if vf.is_some() { "[vout]" } else { "0:v:0" };
-            pass2
-                .args(["-filter_complex", &graph])
-                .args(["-map", vmap, "-map", "[aout]"]);
-        }
-        pass2
-            .args(["-c:a", "aac", "-b:a", &audio_kbps])
-            .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
-            .args(["-progress", "pipe:1", "-nostats"])
-            .arg(&output);
-
-        let st = state.clone();
-        let jid = id.clone();
-        let span = band_hi - band_lo;
-        let r2 = run_with_progress(&mut pass2, move |line| {
-            if let Some(v) = line.strip_prefix("out_time=") {
-                if let Some(cur) = parse_ffmpeg_time(v) {
-                    let pct = (band_lo + (cur / duration) as f32 * span).clamp(band_lo, band_hi);
-                    st.update_job(&jid, |j| {
-                        if pct > j.progress {
-                            j.progress = pct
-                        }
-                    });
-                }
-            }
-        })
+    for (attempt, (band_lo, band_hi)) in bands.iter().copied().enumerate() {
+        let mut cmd = final_pass(job, &encoder, attempt_bps);
+        let r = run_with_progress(
+            &mut cmd,
+            progress(state, id, job.duration, band_lo, band_hi),
+        )
         .await;
-
-        match r2 {
-            Ok(r) if r.success && output.is_file() => {}
-            Ok(r) => {
-                clear_passlog(&source);
-                return fail(&state, &id, pick_err(r.error_tail, "ffmpeg pass 2 failed"));
-            }
-            Err(e) => {
-                clear_passlog(&source);
-                return fail(&state, &id, format!("failed to run ffmpeg: {e}"));
-            }
+        let produced = matches!(&r, Ok(r) if r.success) && job.output.is_file();
+        if !produced {
+            let why = match r {
+                Ok(r) => pick_err(r.error_tail, "ffmpeg failed"),
+                Err(e) => format!("failed to run ffmpeg: {e}"),
+            };
+            let _ = fs::remove_file(&job.output);
+            // The first GPU attempt failing means the GPU cannot take this
+            // source at all (a codec it cannot decode into a format it can
+            // encode, say); that is worth one more try on the CPU.
+            return Err(match (&encoder, attempt) {
+                (Encoder::Vaapi(_), 0) => EncodeError::Hardware(why),
+                _ => EncodeError::Fatal(why),
+            });
         }
 
-        let size = fs::metadata(&output).map(|m| m.len()).unwrap_or(u64::MAX);
-        if size <= target_bytes {
-            clear_passlog(&source);
-            let _ = fs::remove_file(&source);
-            return finish(&state, &id, output, output_name);
+        let size = fs::metadata(&job.output)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        if size <= job.target_bytes {
+            return Ok(());
         }
         closest = Some(closest.map_or(size, |best: u64| best.min(size)));
 
-        let next_bps = retry_video_bps(attempt_bps, duration, size, target_bytes);
+        let next_bps = retry_video_bps(attempt_bps, job.duration, size, job.target_bytes);
         // At the floor there is nothing left to give up, so stop rather than
         // spend another whole encode producing the same file.
         if next_bps >= attempt_bps || next_bps <= MIN_VIDEO_BPS {
             break;
         }
         attempt_bps = next_bps;
-        state.update_job(&id, |j| {
+        state.update_job(id, |j| {
             j.detail = format!("{base_detail} · retry {}", attempt + 1)
         });
     }
 
-    clear_passlog(&source);
+    let _ = fs::remove_file(&job.output);
     let closest_mb = closest.unwrap_or(0) as f64 / (1024.0 * 1024.0);
-    let target_mb = target_bytes as f64 / (1024.0 * 1024.0);
-    fail(
-        &state,
-        &id,
-        format!(
-            "could not get this under {target_mb:.1} MB — the closest was {closest_mb:.1} MB. Try a larger target."
-        ),
-    );
+    let target_mb = job.target_bytes as f64 / (1024.0 * 1024.0);
+    Err(EncodeError::Fatal(format!(
+        "could not get this under {target_mb:.1} MB — the closest was {closest_mb:.1} MB. Try a larger target."
+    )))
+}
+
+/// Maps ffmpeg's `out_time` onto a slice of the job's progress bar.
+fn progress(state: &AppState, id: &str, duration: f64, lo: f32, hi: f32) -> impl FnMut(&str) {
+    let state = state.clone();
+    let id = id.to_string();
+    move |line: &str| {
+        if let Some(cur) = line.strip_prefix("out_time=").and_then(parse_ffmpeg_time) {
+            let pct = (lo + (cur / duration) as f32 * (hi - lo)).clamp(lo, hi);
+            state.update_job(&id, |j| {
+                if pct > j.progress {
+                    j.progress = pct
+                }
+            });
+        }
+    }
+}
+
+fn passlog(job: &VideoJob) -> String {
+    job.source
+        .with_file_name("ffmpeg2pass")
+        .to_string_lossy()
+        .to_string()
+}
+
+/// x264 pass 1: analysis only, no audio, output discarded.
+fn x264_analysis(job: &VideoJob) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y").arg("-i").arg(&job.source);
+    // Both passes must see the same frames, or pass 2's statistics describe a different video.
+    if let Some(f) = job.plan.video_filter() {
+        cmd.args(["-vf", &f]);
+    }
+    cmd.args(["-c:v", "libx264", "-preset", job.plan.preset])
+        .args(["-b:v", &kbps(job.video_bps)])
+        .args(["-pass", "1", "-passlogfile", &passlog(job)])
+        .args(["-an", "-f", "mp4", "-progress", "pipe:1", "-nostats"])
+        .arg("/dev/null");
+    cmd
+}
+
+/// The pass that writes the file.
+fn final_pass(job: &VideoJob, encoder: &Encoder, video_bps: f64) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y");
+    let vf = match encoder {
+        Encoder::Vaapi(device) => {
+            cmd.args(hw::input_args(device));
+            Some(job.plan.vaapi_filter())
+        }
+        Encoder::X264 => job.plan.video_filter(),
+    };
+    cmd.arg("-i").arg(&job.source);
+    // -vf and -filter_complex cannot both be given, so when the audio streams are being mixed
+    // the video filter has to move into the complex graph alongside them.
+    match (&job.audio_filter, &vf) {
+        (Some(audio), Some(v)) => {
+            cmd.args(["-filter_complex", &format!("[0:v:0]{v}[vout];{audio}")])
+                .args(["-map", "[vout]", "-map", "[aout]"]);
+        }
+        (Some(audio), None) => {
+            cmd.args(["-filter_complex", audio])
+                .args(["-map", "0:v:0", "-map", "[aout]"]);
+        }
+        (None, Some(v)) => {
+            cmd.args(["-vf", v]);
+        }
+        (None, None) => {}
+    }
+    let rate = kbps(video_bps);
+    match encoder {
+        Encoder::Vaapi(_) => {
+            cmd.args(["-c:v", "h264_vaapi", "-rc_mode", "VBR"])
+                .args(["-b:v", &rate, "-maxrate", &rate]);
+        }
+        Encoder::X264 => {
+            cmd.args(["-c:v", "libx264", "-preset", job.plan.preset, "-b:v", &rate])
+                .args([
+                    "-pass",
+                    "2",
+                    "-passlogfile",
+                    &passlog(job),
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+        }
+    }
+    cmd.args(["-c:a", "aac", "-b:a", &job.audio_kbps])
+        .args(["-movflags", "+faststart"])
+        .args(["-progress", "pipe:1", "-nostats"])
+        .arg(&job.output);
+    cmd
+}
+
+fn kbps(bps: f64) -> String {
+    format!("{}k", (bps / 1000.0) as u64)
 }
 
 /// Bitrate to aim at next when an encode landed over target.
@@ -447,13 +530,20 @@ fn retry_video_bps(previous_bps: f64, duration: f64, actual_bytes: u64, target_b
 }
 
 /// Pass logs are scratch; remove them whatever the outcome.
-fn clear_passlog(source: &Path) {
+fn clear_passlog(source: &std::path::Path) {
     for suffix in ["-0.log", "-0.log.mbtree"] {
         let _ = fs::remove_file(source.with_file_name(format!("ffmpeg2pass{suffix}")));
     }
 }
 
-/// Walk quality down (and resolution if needed) until the image fits.
+/// Finds the best quality that fits, shrinking the image only when even the
+/// lowest quality is too big.
+///
+/// For each scale the lowest quality is tried first: if that does not fit,
+/// nothing at this scale will, so it moves on after one encode instead of
+/// walking every quality step. If it does fit, a binary search finds the best
+/// quality that still does. That is at most four encodes per scale where the
+/// linear walk took up to seven.
 async fn compress_image(
     state: AppState,
     id: String,
@@ -462,49 +552,67 @@ async fn compress_image(
     output_name: String,
     target_bytes: u64,
 ) {
+    let _permit = state.encode_permit().await;
     state.update_job(&id, |j| j.status = JobStatus::Running);
 
-    // For jpg, -q:v runs 2 (best) .. 31 (worst). webp uses -quality 0-100.
     let is_webp = output.extension().map(|e| e == "webp").unwrap_or(false);
-    let qualities: &[u32] = if is_webp {
-        &[90, 75, 60, 45, 30, 20, 10]
-    } else {
-        &[3, 6, 10, 15, 20, 25, 31]
-    };
-    // If even the worst quality is too big, shrink resolution progressively.
+    let ext = if is_webp { "webp" } else { "jpg" };
     let scales = [1.0_f64, 0.75, 0.5, 0.35, 0.25];
 
-    let total_attempts = (qualities.len() * scales.len()) as f32;
-    let mut attempt = 0.0_f32;
-
-    for scale in scales {
-        for &q in qualities {
-            attempt += 1.0;
+    for (si, scale) in scales.iter().copied().enumerate() {
+        let attempt = |q: usize| source.with_file_name(format!("attempt-{si}-{q}.{ext}"));
+        let encode = |q: usize| {
+            let path = attempt(q);
             let mut cmd = Command::new("ffmpeg");
             cmd.arg("-y").arg("-i").arg(&source);
             if scale < 1.0 {
                 cmd.args(["-vf", &format!("scale=iw*{scale}:ih*{scale}")]);
             }
-            if is_webp {
-                cmd.args(["-quality", &q.to_string()]);
-            } else {
-                cmd.args(["-q:v", &q.to_string()]);
+            let (flag, value) = image_quality(is_webp, q);
+            cmd.args([flag, &value]).arg(&path);
+            async move {
+                let ok = matches!(run_with_progress(&mut cmd, |_| {}).await, Ok(r) if r.success);
+                ok.then(|| fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX))
             }
-            cmd.arg(&output);
+        };
 
-            let ok = matches!(run_with_progress(&mut cmd, |_| {}).await, Ok(r) if r.success);
-            if !ok {
-                return fail(&state, &id, "ffmpeg could not process this image".into());
-            }
-            let size = fs::metadata(&output).map(|m| m.len()).unwrap_or(u64::MAX);
-            state.update_job(&id, |j| {
-                j.progress = ((attempt / total_attempts) * 100.0).clamp(0.0, 99.0)
-            });
-            if size <= target_bytes {
-                let _ = fs::remove_file(&source);
-                return finish(&state, &id, output, output_name);
+        let worst = IMAGE_QUALITY_STEPS - 1;
+        let Some(size) = encode(worst).await else {
+            return fail(&state, &id, "ffmpeg could not process this image".into());
+        };
+        state.update_job(&id, |j| {
+            j.progress = ((si + 1) as f32 / scales.len() as f32 * 90.0).max(j.progress)
+        });
+        if size > target_bytes {
+            let _ = fs::remove_file(attempt(worst));
+            continue;
+        }
+
+        // Invariant: `hi` fits. Look for the best (lowest) index that also does.
+        let (mut lo, mut hi) = (0, worst);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match encode(mid).await {
+                Some(size) if size <= target_bytes => {
+                    let _ = fs::remove_file(attempt(hi));
+                    hi = mid;
+                }
+                Some(_) => {
+                    let _ = fs::remove_file(attempt(mid));
+                    lo = mid + 1;
+                }
+                None => return fail(&state, &id, "ffmpeg could not process this image".into()),
             }
         }
+        if fs::rename(attempt(hi), &output).is_err() {
+            return fail(
+                &state,
+                &id,
+                "could not move the compressed image into place".into(),
+            );
+        }
+        let _ = fs::remove_file(&source);
+        return finish(&state, &id, output, output_name);
     }
 
     fail(
@@ -512,6 +620,21 @@ async fn compress_image(
         &id,
         "could not get the image under the target size even at minimum quality — try a larger target".into(),
     )
+}
+
+/// Quality steps from best to worst.
+const IMAGE_QUALITY_STEPS: usize = 7;
+
+/// ffmpeg's quality flag and value for step `i`: JPEG `-q:v` runs 2 (best) to
+/// 31 (worst), WebP `-quality` 100 (best) to 0.
+fn image_quality(webp: bool, i: usize) -> (&'static str, String) {
+    const JPEG: [u32; IMAGE_QUALITY_STEPS] = [3, 6, 10, 15, 20, 25, 31];
+    const WEBP: [u32; IMAGE_QUALITY_STEPS] = [90, 75, 60, 45, 30, 20, 10];
+    if webp {
+        ("-quality", WEBP[i].to_string())
+    } else {
+        ("-q:v", JPEG[i].to_string())
+    }
 }
 
 fn finish(state: &AppState, id: &str, output: PathBuf, output_name: String) {

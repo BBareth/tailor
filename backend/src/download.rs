@@ -121,7 +121,8 @@ pub async fn start_download(
     state.insert_job(job.clone());
 
     // Run the download in the background and report progress into the job map.
-    tokio::spawn(run_download(state, id, url, format, quality, dir));
+    let work = run_download(state.clone(), id.clone(), url, format, quality, dir);
+    state.spawn_job(&id, work);
 
     Ok(Json(job))
 }

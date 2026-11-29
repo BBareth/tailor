@@ -26,6 +26,8 @@ pub async fn get_job(
 
 /// DELETE /api/jobs/{id} — remove the job and delete all of its files.
 pub async fn delete_job(State(state): State<AppState>, Path(id): Path<String>) -> StatusCode {
+    // Stop the work first, so nothing writes into the directory being removed.
+    state.cancel(&id);
     match state.remove_job(&id) {
         Some(job) => {
             let _ = fs::remove_dir_all(&job.dir);

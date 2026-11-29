@@ -2,7 +2,7 @@
 
 ## The trust model, stated plainly
 
-media_manager is designed for a **single trusted user or a trusted LAN**. It is
+tailor is designed for a **single trusted user or a trusted LAN**. It is
 not hardened for hostile input, and the following are deliberate properties of
 the current design rather than oversights:
 
@@ -21,7 +21,9 @@ the current design rather than oversights:
   reachable instance can be made to fill its disk.
 - **Transcoding hostile media is transcoding hostile media.** `ffmpeg` and
   `yt-dlp` are large, capable programs that parse untrusted formats. Run them
-  in the container, not on your desktop.
+  in the container, not on your desktop. Passing a GPU in for hardware
+  encoding also hands that media to the GPU driver's decoder; leave the device
+  out if that matters more to you than speed.
 
 **Do not expose this directly to the internet.** If you need remote access, put
 it behind something that authenticates first — a VPN such as WireGuard or
@@ -53,7 +55,7 @@ supported; there are no backports.
 
 Please report privately, not in a public issue:
 
-**<https://github.com/BBareth/media_manager/security/advisories/new>**
+**<https://github.com/BBareth/tailor/security/advisories/new>**
 
 Include what an attacker can do, how to reproduce it, and the version. You can
 expect a first reply within about a week. This is a hobby project maintained in

@@ -64,6 +64,23 @@ impl EncodePlan {
             Some(parts.join(","))
         }
     }
+
+    /// The same plan as a VAAPI filter chain (always needed: the frames have
+    /// to reach the GPU even when nothing is scaled).
+    pub fn vaapi_filter(&self) -> String {
+        crate::hw::video_filter(self.height, self.fps)
+    }
+
+    /// "1080p", "30 fps" or "1080p @ 30 fps" for the job card, when the
+    /// plan changes anything.
+    pub fn describe(&self) -> Option<String> {
+        match (self.height, self.fps) {
+            (None, None) => None,
+            (Some(h), None) => Some(format!("{h}p")),
+            (None, Some(f)) => Some(format!("{f} fps")),
+            (Some(h), Some(f)) => Some(format!("{h}p @ {f} fps")),
+        }
+    }
 }
 
 /// Work out how to spend the bitrate budget.

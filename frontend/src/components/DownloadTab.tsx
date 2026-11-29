@@ -1,18 +1,13 @@
 import { useState } from "react";
-import { Job, startDownload } from "../api";
-import JobList from "./JobList";
-
-interface Props {
-  jobs: Job[];
-  onChanged: () => void;
-}
+import { startDownload } from "../api";
+import FormatPicker from "./FormatPicker";
 
 const VIDEO_FORMATS = ["mp4", "mkv", "webm"];
 const AUDIO_FORMATS = ["mp3", "m4a", "opus", "ogg", "wav", "flac"];
 
 const QUALITIES = [
   { value: "best", label: "Best available" },
-  { value: "2160", label: "4K (2160p)" },
+  { value: "2160", label: "2160p (4K)" },
   { value: "1440", label: "1440p" },
   { value: "1080", label: "1080p" },
   { value: "720", label: "720p" },
@@ -20,7 +15,7 @@ const QUALITIES = [
   { value: "360", label: "360p" },
 ];
 
-export default function DownloadTab({ jobs, onChanged }: Props) {
+export default function DownloadTab({ onChanged }: { onChanged: () => void }) {
   const [url, setUrl] = useState("");
   const [format, setFormat] = useState("mp4");
   const [quality, setQuality] = useState("best");
@@ -32,10 +27,7 @@ export default function DownloadTab({ jobs, onChanged }: Props) {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (!url.trim()) {
-      setError("Please paste a video URL.");
-      return;
-    }
+    if (!url.trim()) return setError("Paste a link to a video first.");
     setBusy(true);
     try {
       await startDownload({ url: url.trim(), format, quality });
@@ -49,68 +41,39 @@ export default function DownloadTab({ jobs, onChanged }: Props) {
   }
 
   return (
-    <div className="tab-panel">
-      <form className="card form" onSubmit={submit}>
-        <label className="field">
-          <span>Video URL</span>
-          <input
-            type="text"
-            placeholder="https://www.youtube.com/watch?v=..."
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            autoFocus
-          />
-        </label>
+    <form className="card form" onSubmit={submit}>
+      <div className="url-row">
+        <input
+          type="url"
+          className="url-input"
+          placeholder="Paste a link: YouTube, Vimeo, X, Twitch, SoundCloud…"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          aria-label="Video link"
+          autoFocus
+        />
+        <button className="btn primary" type="submit" disabled={busy}>
+          {busy ? "Starting…" : "Download"}
+        </button>
+      </div>
 
-        <div className="field-row">
-          <label className="field">
-            <span>Format</span>
-            <select value={format} onChange={(e) => setFormat(e.target.value)}>
-              <optgroup label="Video">
-                {VIDEO_FORMATS.map((f) => (
-                  <option key={f} value={f}>
-                    {f.toUpperCase()}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Audio only">
-                {AUDIO_FORMATS.map((f) => (
-                  <option key={f} value={f}>
-                    {f.toUpperCase()}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
-          </label>
+      <div className="field">
+        <span className="label">Save as</span>
+        <FormatPicker video={VIDEO_FORMATS} audio={AUDIO_FORMATS} value={format} onChange={setFormat} />
+      </div>
 
-          <label className="field">
-            <span>Quality</span>
-            <select
-              value={quality}
-              onChange={(e) => setQuality(e.target.value)}
-              disabled={isAudio}
-            >
-              {QUALITIES.map((q) => (
-                <option key={q.value} value={q.value}>
-                  {q.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <button className="btn btn-primary submit" type="submit" disabled={busy}>
-            {busy ? "Starting…" : "Download"}
-          </button>
-        </div>
-
-        {isAudio && (
-          <p className="hint">Audio-only format selected — quality picks the best source audio.</p>
-        )}
-        {error && <p className="form-error">{error}</p>}
-      </form>
-
-      <h2 className="section-title">Downloads</h2>
-      <JobList jobs={jobs} onChanged={onChanged} />
-    </div>
+      <label className="field inline">
+        <span className="label">Quality</span>
+        <select value={quality} onChange={(e) => setQuality(e.target.value)} disabled={isAudio}>
+          {QUALITIES.map((q) => (
+            <option key={q.value} value={q.value}>
+              {q.label}
+            </option>
+          ))}
+        </select>
+        {isAudio && <small className="muted">Audio formats take the best audio available.</small>}
+      </label>
+      {error && <p className="form-error">{error}</p>}
+    </form>
   );
 }

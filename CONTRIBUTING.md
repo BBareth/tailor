@@ -12,7 +12,7 @@ different project rather than a patch to this one.
 
 ## Getting set up
 
-You need Rust (stable), Node 20+, and `ffmpeg`, `ffprobe`, and `yt-dlp` on your
+You need Rust (stable), Node 22+, and `ffmpeg`, `ffprobe`, and `yt-dlp` on your
 `PATH`.
 
 ```bash

@@ -2,7 +2,9 @@ mod cleanup;
 mod compress;
 mod download;
 mod encode_plan;
+mod hw;
 mod jobs;
+mod probe;
 mod proc;
 mod state;
 mod transcode;
@@ -11,10 +13,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     routing::{delete, get, post},
-    Router,
+    Json, Router,
 };
+use serde::Serialize;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -31,7 +34,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "media_manager=info,tower_http=warn".into()),
+                .unwrap_or_else(|_| "tailor=info,tower_http=warn".into()),
         )
         .init();
 
@@ -51,13 +54,27 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let state = AppState::new(data_dir.clone(), retention_secs);
+    // One encode at a time by default: ffmpeg already uses every core, so a
+    // second job only makes both slower. A GPU can take two.
+    let max_jobs: usize = std::env::var("MEDIA_MAX_JOBS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1);
+    let accel = hw::detect(
+        &env_or("MEDIA_HWACCEL", "auto"),
+        &PathBuf::from(env_or("MEDIA_VAAPI_DEVICE", "/dev/dri/renderD128")),
+    )
+    .await;
+
+    let state = AppState::new(data_dir.clone(), retention_secs, accel, max_jobs);
 
     // Background TTL cleanup.
     tokio::spawn(cleanup::run_cleanup(state.clone()));
 
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/info", get(info))
         .route("/downloads", post(download::start_download))
         .route("/transcode", post(transcode::start_transcode))
         .route("/compress", post(compress::start_compress))
@@ -83,11 +100,35 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("cannot bind {addr}: {e}"));
 
-    tracing::info!("media_manager listening on http://{addr}");
+    tracing::info!(
+        "tailor {} listening on http://{addr}",
+        env!("CARGO_PKG_VERSION")
+    );
     tracing::info!("data dir: {}", data_dir.display());
-    tracing::info!("retention: {retention_secs}s");
+    tracing::info!("retention: {retention_secs}s, encodes at a time: {max_jobs}");
 
     axum::serve(listener, app).await.expect("server error");
+}
+
+#[derive(Serialize)]
+struct Info {
+    version: &'static str,
+    /// What video encodes run on, for the footer.
+    encoder: String,
+    hardware: bool,
+    retention_secs: i64,
+    max_jobs: usize,
+}
+
+/// GET /api/info — what this instance is and what it encodes with.
+async fn info(State(state): State<AppState>) -> Json<Info> {
+    Json(Info {
+        version: env!("CARGO_PKG_VERSION"),
+        encoder: state.accel.label(),
+        hardware: state.accel.device().is_some(),
+        retention_secs: state.retention_secs,
+        max_jobs: state.max_jobs,
+    })
 }
 
 fn env_or(key: &str, default: &str) -> String {
