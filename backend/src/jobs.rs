@@ -1,5 +1,3 @@
-use std::fs;
-
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -24,16 +22,12 @@ pub async fn get_job(
     state.get_job(&id).map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
-/// DELETE /api/jobs/{id} — remove the job and delete all of its files.
+/// DELETE /api/jobs/{id} — stop the job and delete all of its files.
 pub async fn delete_job(State(state): State<AppState>, Path(id): Path<String>) -> StatusCode {
-    // Stop the work first, so nothing writes into the directory being removed.
-    state.cancel(&id);
-    match state.remove_job(&id) {
-        Some(job) => {
-            let _ = fs::remove_dir_all(&job.dir);
-            StatusCode::NO_CONTENT
-        }
-        None => StatusCode::NOT_FOUND,
+    if state.discard(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
     }
 }
 
