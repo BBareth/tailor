@@ -4,27 +4,34 @@ interface Option {
 }
 
 interface Props {
-  label: string;
+  /** The radio group's name; every row of one choice shares it. */
+  name: string;
   options: Option[];
   value: string;
   onChange: (value: string) => void;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
 }
 
-/** A row of mutually exclusive choices, for the short lists a select hides. */
-export default function Chips({ label, options, value, onChange }: Props) {
+/**
+ * A row of mutually exclusive choices, for the short lists a select hides.
+ * They are native radios styled as chips, so the group is one Tab stop and
+ * the arrow keys move the choice, across every row that shares the name.
+ */
+export default function Chips({ name, options, value, onChange, ...aria }: Props) {
   return (
-    <div className="chips" role="radiogroup" aria-label={label}>
+    <div className="chips" role="group" {...aria}>
       {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={o.value === value}
-          className={o.value === value ? "chip on" : "chip"}
-          onClick={() => onChange(o.value)}
-        >
+        <label key={o.value} className={o.value === value ? "chip on" : "chip"}>
+          <input
+            type="radio"
+            name={name}
+            value={o.value}
+            checked={o.value === value}
+            onChange={() => onChange(o.value)}
+          />
           {o.label}
-        </button>
+        </label>
       ))}
     </div>
   );

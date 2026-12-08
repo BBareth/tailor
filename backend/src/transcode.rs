@@ -3,18 +3,18 @@ use std::path::{Path, PathBuf};
 
 use axum::{
     extract::{Multipart, State},
-    http::StatusCode,
     Json,
 };
 use chrono::Utc;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
+use crate::ffmpeg::{self, MixVideo};
 use crate::hw;
 use crate::probe::{parse_ffmpeg_time, probe, MediaInfo};
 use crate::proc::run_with_progress;
 use crate::state::{AppState, Job, JobKind, JobStatus};
+use crate::upload::{bad, extension, flag, save_file, text, ApiError, JobDir, Upload};
 
 const TARGET_FORMATS: &[&str] = &[
     // video containers
@@ -29,100 +29,48 @@ const TARGET_FORMATS: &[&str] = &[
 pub async fn start_transcode(
     State(state): State<AppState>,
     mut multipart: Multipart,
-) -> Result<Json<Job>, (StatusCode, String)> {
+) -> Result<Json<Job>, ApiError> {
     let id = Uuid::new_v4().to_string();
-    let dir = state.job_dir(&id);
-    if let Err(e) = fs::create_dir_all(&dir) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("mkdir failed: {e}"),
-        ));
-    }
+    let dir = JobDir::create(state.job_dir(&id))?;
 
     let mut target_format: Option<String> = None;
-    let mut source_path: Option<PathBuf> = None;
-    let mut original_name: Option<String> = None;
+    let mut upload: Option<Upload> = None;
     let mut combine_audio = false;
     let mut reencode = false;
 
-    while let Some(mut field) = multipart
+    while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| bad(format!("invalid multipart body: {e}")))?
     {
-        match field.name() {
-            Some("format") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| bad(format!("could not read format field: {e}")))?;
-                target_format = Some(text.trim().to_lowercase());
-            }
-            Some("combine_audio") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| bad(format!("could not read combine_audio field: {e}")))?;
-                combine_audio = text.trim().eq_ignore_ascii_case("true");
-            }
-            Some("reencode") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| bad(format!("could not read reencode field: {e}")))?;
-                reencode = text.trim().eq_ignore_ascii_case("true");
-            }
-            Some("file") => {
-                let fname = field
-                    .file_name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "upload".to_string());
-                original_name = Some(fname.clone());
-                let ext = Path::new(&fname)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "bin".to_string());
-                let src = dir.join(format!("source.{ext}"));
-                let mut file = tokio::fs::File::create(&src)
-                    .await
-                    .map_err(|e| internal(format!("cannot create upload file: {e}")))?;
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| internal(format!("upload stream error: {e}")))?
-                {
-                    file.write_all(&chunk)
-                        .await
-                        .map_err(|e| internal(format!("write error: {e}")))?;
-                }
-                file.flush()
-                    .await
-                    .map_err(|e| internal(format!("flush error: {e}")))?;
-                source_path = Some(src);
-            }
+        let name = field.name().map(str::to_owned);
+        match name.as_deref() {
+            Some("format") => target_format = Some(text(field).await?.trim().to_lowercase()),
+            Some("combine_audio") => combine_audio = flag(&text(field).await?),
+            Some("reencode") => reencode = flag(&text(field).await?),
+            Some("file") => upload = Some(save_file(field, &dir).await?),
             _ => {}
         }
     }
 
-    let target_format = target_format.ok_or_else(|| bad("missing 'format' field".into()))?;
+    let target_format = target_format.ok_or_else(|| bad("missing 'format' field"))?;
     if !TARGET_FORMATS.contains(&target_format.as_str()) {
-        let _ = fs::remove_dir_all(&dir);
         return Err(bad(format!("unsupported target format: {target_format}")));
     }
-    let source_path = source_path.ok_or_else(|| bad("missing 'file' upload".into()))?;
-    let original_name = original_name.unwrap_or_else(|| "upload".to_string());
+    let Upload {
+        path: source_path,
+        name: original_name,
+        ..
+    } = upload.ok_or_else(|| bad("missing 'file' upload"))?;
 
     let stem = Path::new(&original_name)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
     let output_name = format!("{stem}.{target_format}");
-    let output_path = dir.join(&output_name);
+    let output_path = dir.path().join(&output_name);
 
-    let source_ext = Path::new(&original_name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_else(|| "?".to_string());
+    let source_ext = extension(&original_name).unwrap_or_else(|| "?".to_string());
 
     let job = Job {
         id: id.clone(),
@@ -136,7 +84,7 @@ pub async fn start_transcode(
         error: None,
         created_at: Utc::now().timestamp(),
         output_path: None,
-        dir,
+        dir: dir.keep(),
     };
     state.insert_job(job.clone());
 
@@ -392,34 +340,12 @@ fn ffmpeg_args(
 
     if mix {
         // Mix every source audio stream into a single track.
-        let n = info.audio.len();
-        let labels: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
-        let audio = format!("{labels}amix=inputs={n}:duration=longest:normalize=0[aout]");
-        match (is_audio, &gpu_filter) {
-            (true, _) => push(&mut a, &["-filter_complex", &audio, "-map", "[aout]"]),
-            (false, Some(vf)) => push(
-                &mut a,
-                &[
-                    "-filter_complex",
-                    &format!("[0:v:0]{vf}[vout];{audio}"),
-                    "-map",
-                    "[vout]",
-                    "-map",
-                    "[aout]",
-                ],
-            ),
-            (false, None) => push(
-                &mut a,
-                &[
-                    "-filter_complex",
-                    &audio,
-                    "-map",
-                    "0:v:0?",
-                    "-map",
-                    "[aout]",
-                ],
-            ),
-        }
+        let video = match (is_audio, &gpu_filter) {
+            (true, _) => MixVideo::Drop,
+            (false, Some(vf)) => MixVideo::Filter(vf.as_str()),
+            (false, None) => MixVideo::Map,
+        };
+        a.extend(ffmpeg::mix_audio_args(info.audio.len(), video));
     } else if is_audio {
         if info.audio.len() >= 2 {
             // Multi-track-capable audio container: keep every track.
@@ -522,14 +448,6 @@ fn fail(state: &AppState, id: &str, msg: String) {
         j.status = JobStatus::Failed;
         j.error = Some(msg);
     });
-}
-
-fn bad(msg: String) -> (StatusCode, String) {
-    (StatusCode::BAD_REQUEST, msg)
-}
-
-fn internal(msg: String) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, msg)
 }
 
 #[cfg(test)]

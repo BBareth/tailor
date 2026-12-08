@@ -3,19 +3,19 @@ use std::path::{Path, PathBuf};
 
 use axum::{
     extract::{Multipart, State},
-    http::StatusCode,
     Json,
 };
 use chrono::Utc;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::encode_plan::{plan_encode, EncodePlan};
+use crate::ffmpeg::{self, MixVideo};
 use crate::hw;
 use crate::probe::{parse_ffmpeg_time, probe};
 use crate::proc::run_with_progress;
 use crate::state::{AppState, Job, JobKind, JobStatus};
+use crate::upload::{bad, extension, flag, save_file, text, ApiError, JobDir, Upload};
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif"];
 
@@ -39,99 +39,48 @@ const MAX_PASS2_ATTEMPTS: usize = 3;
 pub async fn start_compress(
     State(state): State<AppState>,
     mut multipart: Multipart,
-) -> Result<Json<Job>, (StatusCode, String)> {
+) -> Result<Json<Job>, ApiError> {
     let id = Uuid::new_v4().to_string();
-    let dir = state.job_dir(&id);
-    if let Err(e) = fs::create_dir_all(&dir) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("mkdir failed: {e}"),
-        ));
-    }
+    let dir = JobDir::create(state.job_dir(&id))?;
 
     let mut target_mb: Option<f64> = None;
-    let mut source_path: Option<PathBuf> = None;
-    let mut original_name: Option<String> = None;
-    let mut upload_size: u64 = 0;
+    let mut upload: Option<Upload> = None;
     let mut combine_audio = false;
 
-    while let Some(mut field) = multipart
+    while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| bad(format!("invalid multipart body: {e}")))?
     {
-        match field.name() {
-            Some("target_mb") => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| bad(format!("could not read target_mb: {e}")))?;
-                target_mb = text.trim().parse::<f64>().ok();
-            }
-            Some("combine_audio") => {
-                let text = field.text().await.unwrap_or_default();
-                combine_audio = matches!(text.trim(), "true" | "1" | "on" | "yes");
-            }
-            Some("file") => {
-                let fname = field
-                    .file_name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "upload".to_string());
-                original_name = Some(fname.clone());
-                let ext = Path::new(&fname)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .unwrap_or_else(|| "bin".to_string());
-                let src = dir.join(format!("source.{ext}"));
-                let mut file = tokio::fs::File::create(&src)
-                    .await
-                    .map_err(|e| internal(format!("cannot create upload file: {e}")))?;
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| internal(format!("upload stream error: {e}")))?
-                {
-                    upload_size += chunk.len() as u64;
-                    file.write_all(&chunk)
-                        .await
-                        .map_err(|e| internal(format!("write error: {e}")))?;
-                }
-                file.flush()
-                    .await
-                    .map_err(|e| internal(format!("flush error: {e}")))?;
-                source_path = Some(src);
-            }
+        let name = field.name().map(str::to_owned);
+        match name.as_deref() {
+            Some("target_mb") => target_mb = text(field).await?.trim().parse::<f64>().ok(),
+            Some("combine_audio") => combine_audio = flag(&text(field).await?),
+            Some("file") => upload = Some(save_file(field, &dir).await?),
             _ => {}
         }
     }
 
     let target_mb = match target_mb {
         Some(v) if (0.1..=100_000.0).contains(&v) => v,
-        Some(_) => {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(bad("target_mb must be between 0.1 and 100000".into()));
-        }
-        None => {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(bad("missing or invalid 'target_mb' field".into()));
-        }
+        Some(_) => return Err(bad("target_mb must be between 0.1 and 100000")),
+        None => return Err(bad("missing or invalid 'target_mb' field")),
     };
-    let source_path = source_path.ok_or_else(|| bad("missing 'file' upload".into()))?;
-    let original_name = original_name.unwrap_or_else(|| "upload".to_string());
+    let Upload {
+        path: source_path,
+        name: original_name,
+        size: upload_size,
+    } = upload.ok_or_else(|| bad("missing 'file' upload"))?;
 
     let target_bytes = (target_mb * 1024.0 * 1024.0) as u64;
     if upload_size <= target_bytes {
-        let _ = fs::remove_dir_all(&dir);
         return Err(bad(format!(
             "'{original_name}' is already {:.1} MB, at or under the {target_mb} MB target",
             upload_size as f64 / (1024.0 * 1024.0)
         )));
     }
 
-    let ext = Path::new(&original_name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let ext = extension(&original_name).unwrap_or_default();
     let is_image = IMAGE_EXTS.contains(&ext.as_str());
 
     let stem = Path::new(&original_name)
@@ -150,7 +99,7 @@ pub async fn start_compress(
         "mp4"
     };
     let output_name = format!("{stem}.compressed.{out_ext}");
-    let output_path = dir.join(&output_name);
+    let output_path = dir.path().join(&output_name);
 
     let job = Job {
         id: id.clone(),
@@ -175,7 +124,7 @@ pub async fn start_compress(
         error: None,
         created_at: Utc::now().timestamp(),
         output_path: None,
-        dir,
+        dir: dir.keep(),
     };
     state.insert_job(job.clone());
 
@@ -211,8 +160,8 @@ struct VideoJob {
     output: PathBuf,
     duration: f64,
     plan: EncodePlan,
-    /// amix graph producing `[aout]`, when the audio tracks are being merged.
-    audio_filter: Option<String>,
+    /// How many audio tracks to merge into one, when they are being merged.
+    mix_tracks: Option<usize>,
     audio_kbps: String,
     target_bytes: u64,
     video_bps: f64,
@@ -259,11 +208,7 @@ async fn compress_video(
 
     // When asked, mix every audio stream into one track (e.g. ShadowPlay's
     // separate game/mic tracks). Only meaningful with 2+ audio streams.
-    let audio_streams = if combine_audio { info.audio.len() } else { 0 };
-    let audio_filter = (audio_streams >= 2).then(|| {
-        let labels: String = (0..audio_streams).map(|i| format!("[0:a:{i}]")).collect();
-        format!("{labels}amix=inputs={audio_streams}:duration=longest:normalize=0[aout]")
-    });
+    let mix_tracks = Some(info.audio.len()).filter(|n| combine_audio && *n >= 2);
 
     let total_bps = (target_bytes as f64 * 8.0 * SIZE_MARGIN) / duration;
     // Give audio a slice of the budget appropriate to how tight it is.
@@ -294,7 +239,7 @@ async fn compress_video(
         output: output.clone(),
         duration,
         plan,
-        audio_filter,
+        mix_tracks,
         audio_kbps: format!("{}k", (audio_bps / 1000.0) as u64),
         target_bytes,
         video_bps,
@@ -468,16 +413,12 @@ fn final_pass(job: &VideoJob, encoder: &Encoder, video_bps: f64) -> Command {
         Encoder::X264 => job.plan.video_filter(),
     };
     cmd.arg("-i").arg(&job.source);
-    // -vf and -filter_complex cannot both be given, so when the audio streams are being mixed
-    // the video filter has to move into the complex graph alongside them.
-    match (&job.audio_filter, &vf) {
-        (Some(audio), Some(v)) => {
-            cmd.args(["-filter_complex", &format!("[0:v:0]{v}[vout];{audio}")])
-                .args(["-map", "[vout]", "-map", "[aout]"]);
+    match (job.mix_tracks, vf.as_deref()) {
+        (Some(n), Some(v)) => {
+            cmd.args(ffmpeg::mix_audio_args(n, MixVideo::Filter(v)));
         }
-        (Some(audio), None) => {
-            cmd.args(["-filter_complex", audio])
-                .args(["-map", "0:v:0", "-map", "[aout]"]);
+        (Some(n), None) => {
+            cmd.args(ffmpeg::mix_audio_args(n, MixVideo::Map));
         }
         (None, Some(v)) => {
             cmd.args(["-vf", v]);
@@ -672,19 +613,73 @@ fn trim_float(v: f64) -> String {
     }
 }
 
-fn bad(msg: String) -> (StatusCode, String) {
-    (StatusCode::BAD_REQUEST, msg)
-}
-
-fn internal(msg: String) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, msg)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MB: f64 = 1024.0 * 1024.0;
+
+    fn video_job(height: Option<u32>, mix_tracks: Option<usize>) -> VideoJob {
+        VideoJob {
+            source: PathBuf::from("/data/x/source.mp4"),
+            output: PathBuf::from("/data/x/out.compressed.mp4"),
+            duration: 10.0,
+            plan: EncodePlan {
+                height,
+                fps: None,
+                preset: "faster",
+            },
+            mix_tracks,
+            audio_kbps: "96k".into(),
+            target_bytes: (10.0 * MB) as u64,
+            video_bps: 1_000_000.0,
+        }
+    }
+
+    fn line(cmd: &Command) -> String {
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        args.join(" ")
+    }
+
+    /// The same mapping as a conversion: mixing never makes the video stream
+    /// mandatory when it was optional without mixing.
+    #[test]
+    fn mixing_without_a_filter_maps_the_video_as_optional() {
+        let line = line(&final_pass(&video_job(None, Some(2)), &Encoder::X264, 1e6));
+        assert!(line.contains("-map 0:v:0? -map [aout]"), "{line}");
+        assert!(!line.contains("-vf"), "{line}");
+        assert!(line.contains("-pass 2"), "{line}");
+    }
+
+    #[test]
+    fn mixing_with_a_scale_puts_both_in_one_graph() {
+        let line = line(&final_pass(
+            &video_job(Some(720), Some(2)),
+            &Encoder::X264,
+            1e6,
+        ));
+        assert!(
+            line.contains("[0:v:0]scale=-2:720[vout];[0:a:0][0:a:1]amix"),
+            "{line}"
+        );
+        assert!(line.contains("-map [vout] -map [aout]"), "{line}");
+        assert!(!line.contains("-vf"), "{line}");
+    }
+
+    #[test]
+    fn without_mixing_the_scale_is_a_plain_filter() {
+        let line = line(&final_pass(
+            &video_job(Some(720), None),
+            &Encoder::X264,
+            1e6,
+        ));
+        assert!(line.contains("-vf scale=-2:720"), "{line}");
+        assert!(!line.contains("-filter_complex"), "{line}");
+    }
 
     /// The case that prompted this: an 8 s clip asked for 0.5 MB came back at
     /// 0.52 MB. The next attempt has to aim meaningfully lower.

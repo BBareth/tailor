@@ -14,7 +14,13 @@ pub async fn run_cleanup(state: AppState) {
     // First sweep shortly after boot to clear anything left from a previous run.
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
-        sweep(&state);
+        // On a blocking thread, since it is all file system work, and in its
+        // own task, so a panic in one sweep is logged and the next one still
+        // runs instead of retention stopping for good.
+        let s = state.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || sweep(&s)).await {
+            tracing::error!(error = %e, "cleanup sweep failed; retrying next interval");
+        }
         tokio::time::sleep(SWEEP_INTERVAL).await;
     }
 }
@@ -24,17 +30,8 @@ fn sweep(state: &AppState) {
     let cutoff = now - state.retention_secs;
 
     // 1. Expire tracked jobs by their creation time.
-    let expired: Vec<String> = {
-        let Ok(map) = state.jobs.lock() else { return };
-        map.values()
-            .filter(|j| j.created_at < cutoff)
-            .map(|j| j.id.clone())
-            .collect()
-    };
-    for id in &expired {
-        state.cancel(id);
-        if let Some(job) = state.remove_job(id) {
-            let _ = fs::remove_dir_all(&job.dir);
+    for id in state.created_before(cutoff) {
+        if state.discard(&id) {
             tracing::info!(job = %id, "cleanup: removed expired job");
         }
     }

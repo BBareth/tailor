@@ -2,12 +2,14 @@ mod cleanup;
 mod compress;
 mod download;
 mod encode_plan;
+mod ffmpeg;
 mod hw;
 mod jobs;
 mod probe;
 mod proc;
 mod state;
 mod transcode;
+mod upload;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

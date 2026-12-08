@@ -60,7 +60,7 @@ pub type JobMap = Arc<Mutex<HashMap<String, Job>>>;
 /// Shared application state handed to every request handler.
 #[derive(Clone)]
 pub struct AppState {
-    pub jobs: JobMap,
+    jobs: JobMap,
     pub data_dir: PathBuf,
     /// How long finished/abandoned files live before cleanup deletes them.
     pub retention_secs: i64,
@@ -173,8 +173,74 @@ impl AppState {
         self.jobs().remove(id)
     }
 
+    /// Stops a job, forgets it and deletes its files. False when there was no
+    /// such job.
+    pub fn discard(&self, id: &str) -> bool {
+        self.cancel(id);
+        match self.remove_job(id) {
+            Some(job) => {
+                let _ = std::fs::remove_dir_all(&job.dir);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ids of the jobs created before `cutoff` (Unix seconds).
+    pub fn created_before(&self, cutoff: i64) -> Vec<String> {
+        self.jobs()
+            .values()
+            .filter(|j| j.created_at < cutoff)
+            .map(|j| j.id.clone())
+            .collect()
+    }
+
     /// Directory that holds all files for a given job.
     pub fn job_dir(&self, id: &str) -> PathBuf {
         self.data_dir.join(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str, created_at: i64) -> Job {
+        Job {
+            id: id.into(),
+            kind: JobKind::Download,
+            status: JobStatus::Completed,
+            progress: 100.0,
+            title: id.into(),
+            detail: String::new(),
+            output_name: None,
+            output_size: None,
+            error: None,
+            created_at,
+            output_path: None,
+            dir: std::env::temp_dir().join(format!("tailor-test-{}", uuid::Uuid::new_v4())),
+        }
+    }
+
+    /// One panic while the lock was held must not blind the retention sweep
+    /// for the rest of the process's life.
+    #[test]
+    fn expiry_survives_a_poisoned_lock() {
+        let state = AppState::new(std::env::temp_dir(), 60, Accel::Software, 1);
+        state.insert_job(job("old", 10));
+        state.insert_job(job("new", 1_000));
+
+        let jobs = Arc::clone(&state.jobs);
+        let _ = std::thread::spawn(move || {
+            let _guard = jobs.lock().unwrap();
+            panic!("poison the job map");
+        })
+        .join();
+        assert!(state.jobs.is_poisoned());
+
+        assert_eq!(state.created_before(500), vec!["old".to_string()]);
+        assert!(state.discard("old"));
+        assert!(!state.discard("old"));
+        assert!(state.get_job("new").is_some());
     }
 }

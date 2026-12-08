@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A convert or compress upload that failed or was abandoned part-way left its
+  partial file on disk until the next day's cleanup; with a 50 GiB upload
+  limit that could be a lot of disk. The job directory now removes itself
+  unless the job starts, including when the browser disconnects mid-upload.
+- One panic anywhere could stop the retention sweep for good, so files were
+  never deleted again until a restart. It now carries on, and logs it.
+- Convert and Compress each built their own audio-merge filter graph, and
+  the copies had drifted apart: Compress required a video stream where
+  Convert did not. They share one graph now, with tests.
+- Downloads took the newest file in their directory as the result, which
+  could be a thumbnail or a leftover `.part` file. They now use the path
+  yt-dlp reports after merging and converting.
+- Convert and Compress read the same form differently: Convert only took
+  `true` for the audio-merge checkbox and kept upper-case extensions. Both
+  accept `true`, `1`, `on` and `yes`, and lowercase extensions.
+- Switching tabs threw away the files and options chosen on the others, and
+  left an upload running where it could not be seen or stopped.
+- A failed upload cleared every selected file, and picking more files
+  replaced the ones already chosen.
+- Compress uploaded files that were already under the target, only for the
+  server to turn them away afterwards.
+- The × next to Save stopped a running job or deleted a finished file at
+  once, and failed silently when the request did.
+- With the server unreachable the only sign was a small red dot, while the
+  job list said "Nothing here yet."
+- Several text colours in the light theme, and placeholders in the dark one,
+  fell below WCAG AA contrast; inputs and the selected tab had barely
+  visible edges.
+- A long filename in an upload error widened the page on a phone.
+
+### Changed
+
+- Uploads can be cancelled. A failed file stays in the list with Retry and
+  Remove, and new files are added to the list instead of replacing it.
+- Stopping or deleting a job asks first; a failed job is dismissed at once.
+- When the server is unreachable a banner says so and offers Retry now; the
+  header's encoder and version refresh when it comes back.
+- Keyboard and screen readers: the tabs and the format and size choices
+  follow the standard tab and radio-group patterns (arrow keys, one Tab
+  stop each), errors, finished jobs and connection changes are announced,
+  and progress bars expose their value.
+- The name in the header and the browser tab is written "tailor".
+
 ## [0.2.0] - 2026-11-29
 
 The project is now **tailor** (it was media_manager). The image moves to
