@@ -55,6 +55,29 @@
   box-sizing: border-box;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  padding: 0;
+}
+
 html,
 body {
   margin: 0;
@@ -161,6 +184,28 @@ select {
   box-shadow: 0 0 0 4px var(--danger-soft);
 }
 
+.offline-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 10px 12px 10px 16px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  font-size: 13px;
+}
+
+.offline-banner p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.offline-banner strong {
+  color: var(--danger);
+}
+
 /* ---- Tabs ---- */
 
 .tabs {
@@ -179,8 +224,9 @@ select {
   align-items: center;
   justify-content: center;
   gap: 8px;
+  min-width: 0;
   padding: 8px 12px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 9px;
   background: transparent;
   color: var(--muted);
@@ -209,9 +255,10 @@ select {
 }
 
 .form {
+  --form-gap: 18px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--form-gap);
   padding: 20px;
 }
 
@@ -236,6 +283,10 @@ select {
   color: var(--muted);
 }
 
+legend.label {
+  margin-bottom: 8px;
+}
+
 input[type="text"],
 input[type="url"],
 input[type="number"],
@@ -248,9 +299,10 @@ select {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
+/* A transparent outline still shows in forced-colors mode. */
 input:focus,
 select:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -282,15 +334,35 @@ select:disabled {
 }
 
 .chip {
-  height: 34px;
-  padding: 0 13px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 6px 13px;
   border: 1px solid var(--border-strong);
   border-radius: 999px;
   background: var(--surface);
   font-size: 13px;
   font-weight: 550;
+  line-height: 1.2;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+/* The radio itself is invisible; the chip is what shows its state and focus. */
+.chip input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.chip:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .chip:hover {
@@ -338,7 +410,8 @@ select:disabled {
 
 .size-input input {
   width: 92px;
-  height: 34px;
+  min-height: 34px;
+  height: auto;
 }
 
 .toggles {
@@ -385,14 +458,35 @@ select:disabled {
   font-size: 13px;
 }
 
-.form-error {
+/* Stays mounted as a live region; while empty it takes no room. */
+.form-message:empty {
+  margin-top: calc(-1 * var(--form-gap));
+}
+
+.form-error,
+.form-note {
   margin: 0;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
   font-size: 13px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.form-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.form-note {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.submit-row {
+  display: flex;
+  gap: 10px;
+  flex: none;
 }
 
 /* ---- Buttons ---- */
@@ -401,6 +495,7 @@ select:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   height: 40px;
   padding: 0 18px;
   border: 1px solid var(--border-strong);
@@ -409,8 +504,15 @@ select:disabled {
   font-weight: 600;
   white-space: nowrap;
   text-decoration: none;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--surface);
 }
 
 .btn.primary {
@@ -437,8 +539,9 @@ select:disabled {
 .icon-btn {
   display: inline-grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  flex: none;
+  width: 40px;
+  height: 40px;
   padding: 0;
   border: 0;
   border-radius: 8px;
@@ -449,6 +552,32 @@ select:disabled {
 
 .icon-btn:hover {
   background: var(--surface-2);
+  color: var(--text);
+}
+
+.icon-btn.remove:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.link-btn {
+  align-self: flex-start;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
   color: var(--text);
 }
 
@@ -522,8 +651,8 @@ select:disabled {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 36px;
-  padding: 0 4px 0 12px;
+  min-height: 40px;
+  padding: 2px 0 2px 12px;
   border-radius: 8px;
   font-size: 14px;
 }
@@ -532,15 +661,43 @@ select:disabled {
   background: var(--surface-2);
 }
 
-.file-queue-name {
+.file-queue-main {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
+}
+
+.file-queue-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.file-queue-note {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.file-queue li.failed .file-queue-note {
+  color: var(--danger);
+}
+
+.file-queue-size {
+  flex: none;
+  font-size: 13px;
+}
+
+.file-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
 .upload-bar {
+  flex: none;
   width: 80px;
   height: 5px;
   margin-right: 12px;
@@ -569,6 +726,10 @@ select:disabled {
   margin: 0 0 10px;
   font-size: 15px;
   font-weight: 650;
+}
+
+.jobs-section h2:focus {
+  outline: none;
 }
 
 .count {
@@ -656,6 +817,30 @@ select:disabled {
   font-weight: 600;
 }
 
+.job-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.job-confirm span {
+  flex: 1 1 auto;
+}
+
+.job-action-error {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .job-meta {
   display: flex;
   flex-wrap: wrap;
@@ -724,13 +909,13 @@ select:disabled {
   font-family: var(--mono);
   font-size: 12px;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .job-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 12px;
   flex: none;
 }
 
@@ -767,6 +952,33 @@ select:disabled {
     align-items: stretch;
   }
 
+  .submit-row .btn {
+    flex: 1;
+  }
+
+  /* Wrap names instead of cutting them to a few letters: two recordings
+     that differ only at the end must stay tellable apart. */
+  .job-title,
+  .file-queue-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* Actions drop below the text, so the name gets the full width. */
+  .job {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .job-main {
+    flex-basis: calc(100% - 50px);
+  }
+
+  .job-actions {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+  }
+
   .format-group {
     align-items: flex-start;
     flex-direction: column;
@@ -775,6 +987,38 @@ select:disabled {
 
   .tab svg {
     display: none;
+  }
+
+  .tab {
+    padding: 8px 6px;
+  }
+
+  /* A queued file's name and note get the whole row; size and actions
+     follow underneath. */
+  .file-queue li {
+    flex-wrap: wrap;
+    column-gap: 8px;
+    padding: 6px 8px 4px 12px;
+  }
+
+  .file-queue-main {
+    flex-basis: 100%;
+  }
+
+  .file-queue-size {
+    margin-right: auto;
+  }
+}
+
+@media (pointer: coarse) {
+  .icon-btn,
+  .btn.small {
+    min-width: 44px;
+    height: 44px;
+  }
+
+  .chip {
+    min-height: 40px;
   }
 }
 

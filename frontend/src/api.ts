@@ -54,10 +54,21 @@ export async function startDownload(params: DownloadParams): Promise<Job> {
 
 export type Progress = (fraction: number) => void;
 
+/** Thrown when an upload is cancelled through its AbortSignal. */
+export class UploadCancelled extends Error {
+  constructor() {
+    super("upload cancelled");
+    this.name = "UploadCancelled";
+  }
+}
+
 /** POST a form with upload progress, which fetch() cannot report. */
-function upload(path: string, form: FormData, onProgress?: Progress): Promise<Job> {
+function upload(path: string, form: FormData, onProgress?: Progress, signal?: AbortSignal): Promise<Job> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new UploadCancelled());
     const xhr = new XMLHttpRequest();
+    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.onabort = () => reject(new UploadCancelled());
     xhr.open("POST", `${API}${path}`);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
@@ -81,26 +92,28 @@ function upload(path: string, form: FormData, onProgress?: Progress): Promise<Jo
 export function startTranscode(
   file: File,
   opts: { format: string; combineAudio: boolean; reencode: boolean },
-  onProgress?: Progress
+  onProgress?: Progress,
+  signal?: AbortSignal
 ): Promise<Job> {
   const form = new FormData();
   form.append("format", opts.format);
   form.append("combine_audio", String(opts.combineAudio));
   form.append("reencode", String(opts.reencode));
   form.append("file", file);
-  return upload("/transcode", form, onProgress);
+  return upload("/transcode", form, onProgress, signal);
 }
 
 export function startCompress(
   file: File,
   opts: { targetMb: number; combineAudio: boolean },
-  onProgress?: Progress
+  onProgress?: Progress,
+  signal?: AbortSignal
 ): Promise<Job> {
   const form = new FormData();
   form.append("target_mb", String(opts.targetMb));
   form.append("combine_audio", String(opts.combineAudio));
   form.append("file", file);
-  return upload("/compress", form, onProgress);
+  return upload("/compress", form, onProgress, signal);
 }
 
 export async function listJobs(): Promise<Job[]> {

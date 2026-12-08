@@ -1,27 +1,27 @@
 import { useRef, useState } from "react";
 
 interface Props {
-  accept?: string;
-  multiple?: boolean;
-  fileNames: string[];
+  accept: string;
+  /** How many files are already queued. */
+  count: number;
   onPick: (files: File[]) => void;
 }
 
 /// Styled replacement for the native file input: a clickable drop zone with
-/// keyboard support. The real input stays hidden and is cleared after every
-/// pick so selecting the same file twice still fires onChange.
-export default function FilePicker({ accept, multiple, fileNames, onPick }: Props) {
+/// keyboard support. Picked or dropped files are added to the queue. The real
+/// input stays hidden and is cleared after every pick so selecting the same
+/// file twice still fires onChange.
+export default function FilePicker({ accept, count, onPick }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
 
   function handleFiles(list: FileList | null) {
-    const files = list ? Array.from(list) : [];
-    onPick(multiple ? files : files.slice(0, 1));
+    if (list && list.length > 0) onPick(Array.from(list));
   }
 
   return (
     <div
-      className={`file-picker${dragOver ? " drag-over" : ""}${fileNames.length > 0 ? " has-files" : ""}`}
+      className={`file-picker${dragOver ? " drag-over" : ""}${count > 0 ? " has-files" : ""}`}
       role="button"
       tabIndex={0}
       onClick={() => inputRef.current?.click()}
@@ -46,7 +46,7 @@ export default function FilePicker({ accept, multiple, fileNames, onPick }: Prop
         ref={inputRef}
         type="file"
         accept={accept}
-        multiple={multiple}
+        multiple
         hidden
         onChange={(e) => {
           handleFiles(e.target.files);
@@ -61,15 +61,15 @@ export default function FilePicker({ accept, multiple, fileNames, onPick }: Prop
         </svg>
       </span>
       <span className="file-picker-text">
-        {fileNames.length === 0 ? (
+        {count === 0 ? (
           <>
-            <strong>Choose {multiple ? "files" : "a file"}</strong>
+            <strong>Choose files</strong>
             <span>or drag and drop here</span>
           </>
         ) : (
           <>
-            <strong>{fileNames.length === 1 ? fileNames[0] : `${fileNames.length} files selected`}</strong>
-            <span>Click to change</span>
+            <strong>Add more files</strong>
+            <span>or drop them here</span>
           </>
         )}
       </span>

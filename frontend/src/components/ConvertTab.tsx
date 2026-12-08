@@ -1,33 +1,42 @@
 import { useState } from "react";
 import { startTranscode } from "../api";
 import FileField from "./FileField";
+import FormMessage from "./FormMessage";
 import FormatPicker from "./FormatPicker";
-import { submitLabel, useUploads } from "./useUploads";
+import SubmitButtons from "./SubmitButtons";
+import { useUploads } from "./useUploads";
 
 const VIDEO_FORMATS = ["mp4", "mkv", "mov", "webm", "avi"];
 const AUDIO_FORMATS = ["mp3", "m4a", "ogg", "opus", "wav", "flac"];
 const SINGLE_TRACK = ["mp3", "opus", "wav", "flac"];
 
 export default function ConvertTab({ onChanged }: { onChanged: () => void }) {
-  const uploads = useUploads(onChanged);
   const [format, setFormat] = useState("mp4");
   const [combineAudio, setCombineAudio] = useState(false);
   const [reencode, setReencode] = useState(false);
+  const uploads = useUploads({
+    onChanged,
+    empty: "Choose at least one file to convert.",
+    send: (file, onProgress, signal) =>
+      startTranscode(file, { format, combineAudio, reencode }, onProgress, signal),
+  });
 
-  async function submit(e: React.FormEvent) {
+  function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (uploads.files.length === 0) return uploads.setError("Choose at least one file to convert.");
-    await uploads.run((file, onProgress) => startTranscode(file, { format, combineAudio, reencode }, onProgress));
+    uploads.run();
   }
 
   return (
     <form className="card form" onSubmit={submit}>
       <FileField uploads={uploads} accept="audio/*,video/*,.avi,.mkv,.mov,.flv,.wmv,.m4v" />
 
-      <div className="field">
-        <span className="label">Convert to</span>
-        <FormatPicker video={VIDEO_FORMATS} audio={AUDIO_FORMATS} value={format} onChange={setFormat} />
-      </div>
+      <FormatPicker
+        legend="Convert to"
+        video={VIDEO_FORMATS}
+        audio={AUDIO_FORMATS}
+        value={format}
+        onChange={setFormat}
+      />
 
       <div className="toggles">
         <label className="toggle">
@@ -52,11 +61,10 @@ export default function ConvertTab({ onChanged }: { onChanged: () => void }) {
 
       <div className="form-footer">
         <span />
-        <button className="btn primary" type="submit" disabled={uploads.current !== null}>
-          {submitLabel(uploads, "Convert")}
-        </button>
+        <SubmitButtons uploads={uploads} verb="Convert" />
       </div>
-      {uploads.error && <p className="form-error">{uploads.error}</p>}
+      <FormMessage message={uploads.message} />
     </form>
   );
 }
+

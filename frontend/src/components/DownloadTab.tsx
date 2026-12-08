@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { startDownload } from "../api";
+import FormMessage from "./FormMessage";
 import FormatPicker from "./FormatPicker";
 
 const VIDEO_FORMATS = ["mp4", "mkv", "webm"];
@@ -23,6 +24,7 @@ export default function DownloadTab({ onChanged }: { onChanged: () => void }) {
   const [error, setError] = useState<string | null>(null);
 
   const isAudio = AUDIO_FORMATS.includes(format);
+  const errorId = useId();
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -50,17 +52,15 @@ export default function DownloadTab({ onChanged }: { onChanged: () => void }) {
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           aria-label="Video link"
-          autoFocus
+          aria-invalid={error !== null}
+          aria-describedby={error ? errorId : undefined}
         />
         <button className="btn primary" type="submit" disabled={busy}>
           {busy ? "Starting…" : "Download"}
         </button>
       </div>
 
-      <div className="field">
-        <span className="label">Save as</span>
-        <FormatPicker video={VIDEO_FORMATS} audio={AUDIO_FORMATS} value={format} onChange={setFormat} />
-      </div>
+      <FormatPicker legend="Save as" video={VIDEO_FORMATS} audio={AUDIO_FORMATS} value={format} onChange={setFormat} />
 
       <label className="field inline">
         <span className="label">Quality</span>
@@ -73,7 +73,7 @@ export default function DownloadTab({ onChanged }: { onChanged: () => void }) {
         </select>
         {isAudio && <small className="muted">Audio formats take the best audio available.</small>}
       </label>
-      {error && <p className="form-error">{error}</p>}
+      <FormMessage id={errorId} message={error ? { tone: "error", text: error } : null} />
     </form>
   );
 }
