@@ -1,4 +1,5 @@
-/* Tailor. Colours are tokens; the dark set applies when the system is dark. */
+/* tailor. Colours are tokens; the dark set applies when the system is dark.
+   Text tokens clear 4.5:1 on every surface they sit on, --control-border 3:1. */
 
 :root {
   color-scheme: light dark;
@@ -7,18 +8,19 @@
   --surface-2: #f0f2f5;
   --border: #e2e5ea;
   --border-strong: #cfd4dc;
+  --control-border: #7d8592;
   --text: #15171b;
   --muted: #646b77;
-  --accent: #5161f5;
-  --accent-hover: #4352e6;
+  --accent: #4453e8;
+  --accent-hover: #3a48d6;
   --accent-soft: #eceefe;
   --accent-ink: #ffffff;
   --tab-on: #ffffff;
-  --ok: #138a45;
+  --ok: #0e7238;
   --ok-soft: #e4f5ea;
   --warn: #b26b00;
   --warn-soft: #fdf1dc;
-  --danger: #d0312d;
+  --danger: #b82522;
   --danger-soft: #fde8e7;
   --shadow: 0 1px 2px rgb(16 24 40 / 0.05), 0 4px 16px rgb(16 24 40 / 0.05);
   --radius: 14px;
@@ -34,6 +36,7 @@
     --surface-2: #1c2027;
     --border: #262b33;
     --border-strong: #353b45;
+    --control-border: #6b7381;
     --text: #e7e9ed;
     --muted: #8d94a0;
     --accent: #7383ff;
@@ -98,6 +101,11 @@ input,
 select {
   font: inherit;
   color: inherit;
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 :focus-visible {
@@ -241,6 +249,7 @@ select {
 
 .tab.on {
   background: var(--tab-on);
+  border-color: var(--control-border);
   color: var(--text);
   box-shadow: var(--shadow);
 }
@@ -293,7 +302,7 @@ input[type="number"],
 select {
   height: 40px;
   padding: 0 12px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
   background: var(--surface);
   transition: border-color 0.15s, box-shadow 0.15s;
