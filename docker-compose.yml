@@ -7,7 +7,7 @@ services:
       # host — there is no authentication. To keep it local, use "127.0.0.1:8080:8080".
       - "8080:8080"
     environment:
-      # How long (seconds) downloaded/converted files live before auto-deletion.
+      # How long (seconds) finished jobs and their files live before auto-deletion.
       # Default is one day. Lower it to keep less on disk.
       MEDIA_RETENTION_SECS: "86400"
       # How many conversions/compressions run at once; the rest wait their turn.

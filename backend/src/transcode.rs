@@ -83,6 +83,7 @@ pub async fn start_transcode(
         output_size: None,
         error: None,
         created_at: Utc::now().timestamp(),
+        finished_at: None,
         output_path: None,
         dir: dir.keep(),
     };

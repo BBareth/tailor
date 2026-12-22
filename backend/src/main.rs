@@ -26,7 +26,7 @@ use tower_http::trace::TraceLayer;
 
 use state::AppState;
 
-/// Default retention: files older than this are deleted by the cleanup sweep.
+/// Default retention: how long finished jobs and their files are kept.
 const DEFAULT_RETENTION_SECS: i64 = 24 * 60 * 60;
 /// Upload ceiling for transcode sources (50 GiB).
 const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024 * 1024;

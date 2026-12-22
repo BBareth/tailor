@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tracks" was off. It now keeps all of them and counts each track's bitrate
   in the size budget, scaling the per-track rate down when there are several
   so audio cannot consume the whole target.
+- Retention deleted jobs by creation time and could cancel one that was still
+  queued or running. Only finished jobs now expire, counted from when they
+  finished; unfinished uploads and stray folders from earlier runs are still
+  cleaned as before.
 
 ## [0.2.1] - 2026-12-08
 

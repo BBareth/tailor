@@ -34,8 +34,9 @@ Three things, one container, no accounts and no library to curate:
   best quality that fits.
 
 Select several files and they queue up, one encode at a time. Deleting a job
-stops it. Finished files download straight to the browser, and everything on
-the server is deleted after a day (configurable), so the disk never fills up.
+stops it. Finished files download straight to the browser, and every finished
+job and its files are deleted a day after it finishes (configurable), so the
+disk never fills up.
 
 Convert and Compress can also **merge separate audio tracks into one**, for
 recordings that keep game and microphone audio apart (ShadowPlay, OBS
@@ -147,7 +148,7 @@ Everything is an environment variable; there is no config file.
 | Variable               | Default              | What it does                                    |
 | ---------------------- | -------------------- | ----------------------------------------------- |
 | `PORT`                 | `8080`               | HTTP port inside the container.                 |
-| `MEDIA_RETENTION_SECS` | `86400` (1 day)      | Age at which files and job records are deleted. |
+| `MEDIA_RETENTION_SECS` | `86400` (1 day)      | How long finished jobs and their files are kept after finishing. Running jobs are never expired. |
 | `MEDIA_MAX_JOBS`       | `1`                  | Conversions and compressions run at once. The rest wait. One is right for the CPU, which ffmpeg already keeps busy; a GPU can take two. Downloads never wait. |
 | `MEDIA_HWACCEL`        | `auto`               | `auto` uses the GPU when the test encode works, `off` never tries. |
 | `MEDIA_VAAPI_DEVICE`   | `/dev/dri/renderD128` | The render node to use.                        |
@@ -182,7 +183,8 @@ codecs (so a conversion knows what it can copy), the resolution and frame rate
 (so a compression can plan) and the audio tracks. Conversions and compressions
 wait for an encode slot, then run `ffmpeg`. The frontend polls `/api/jobs` for
 progress, and a sweep every 30 minutes deletes anything past its retention age,
-including stray folders left by earlier runs.
+including stray folders left by earlier runs; queued and running jobs are left
+alone.
 
 `yt-dlp` is installed from PyPI into a virtualenv rather than used as the
 standalone binary, which self-extracts at runtime and fails on hosts with a

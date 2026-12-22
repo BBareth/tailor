@@ -193,8 +193,7 @@ export default function App() {
       </main>
 
       <footer className="app-footer">
-        Files are deleted {info ? formatSpan(info.retention_secs) : "a day"} after they are made, so save what you
-        need.
+        Files are deleted {info ? formatSpan(info.retention_secs) : "a day"} after they finish, so save what you need.
         {info && (
           <>
             {" · "}
