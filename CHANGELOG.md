@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+### Fixed
+
+- Converting or compressing a file whose name matched its result's name —
+  `source.mp4` to MP4 — wrote the output over the upload, deleted the source
+  and failed. Inputs and outputs now live in separate `input/` and `output/`
+  directories with server-chosen filenames, so a request filename can no
+  longer collide with the result or choose where the output is written.
+- Compress silently dropped every audio track but the first when "Merge audio
+  tracks" was off. It now keeps all of them and counts each track's bitrate
+  in the size budget, scaling the per-track rate down when there are several
+  so audio cannot consume the whole target.
+- Retention deleted jobs by creation time and could cancel one that was still
+  queued or running. Only finished jobs now expire, counted from when they
+  finished; unfinished uploads and stray folders from earlier runs are still
+  cleaned as before.
+- An encode could hang while holding the only encode slot: one non-UTF-8 line
+  from ffmpeg stopped its output being drained and filled the pipe, and
+  `ffprobe` had no timeout inside the slot. Output is now read as bytes,
+  decoded lossily and bounded per line, with carriage-return progress still
+  parsed; `ffprobe` is killed after 60 s, and the other spawned processes are
+  killed on drop too.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed
@@ -140,7 +164,8 @@ First public release.
   directory must be writable by that uid —
   `sudo chown -R 10001:10001 <dir>`. Named volumes need nothing.
 
-[Unreleased]: https://github.com/BBareth/tailor/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/BBareth/tailor/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/BBareth/tailor/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BBareth/tailor/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BBareth/tailor/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/BBareth/tailor/compare/v0.1.0...v0.1.1

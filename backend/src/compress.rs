@@ -27,6 +27,16 @@ const SIZE_MARGIN: f64 = 0.97;
 /// search gives up rather than a number to creep past.
 const MIN_VIDEO_BPS: f64 = 40_000.0;
 
+/// Audio may take at most this share of the budget, however many tracks it has.
+/// Without a cap, eight 96 kbps tracks would swallow a 5 MB, 60 s target whole
+/// and leave the video nothing.
+const MAX_AUDIO_SHARE: f64 = 0.5;
+
+/// Below this per-track audio bitrate the result is not worth delivering; a
+/// target too small even for this plus the video floor is left to the retry
+/// loop to refuse.
+const MIN_AUDIO_BPS_PER_TRACK: f64 = 32_000.0;
+
 /// How many times the final pass may run. The first attempt is the common
 /// case; the retries exist for sources where the encoder overshoots its
 /// requested bitrate.
@@ -99,7 +109,7 @@ pub async fn start_compress(
         "mp4"
     };
     let output_name = format!("{stem}.compressed.{out_ext}");
-    let output_path = dir.path().join(&output_name);
+    let output_path = dir.output_path(out_ext);
 
     let job = Job {
         id: id.clone(),
@@ -123,6 +133,7 @@ pub async fn start_compress(
         output_size: None,
         error: None,
         created_at: Utc::now().timestamp(),
+        finished_at: None,
         output_path: None,
         dir: dir.keep(),
     };
@@ -211,15 +222,8 @@ async fn compress_video(
     let mix_tracks = Some(info.audio.len()).filter(|n| combine_audio && *n >= 2);
 
     let total_bps = (target_bytes as f64 * 8.0 * SIZE_MARGIN) / duration;
-    // Give audio a slice of the budget appropriate to how tight it is.
-    let audio_bps: f64 = if total_bps > 1_000_000.0 {
-        128_000.0
-    } else if total_bps > 400_000.0 {
-        96_000.0
-    } else {
-        64_000.0
-    };
-    let video_bps = (total_bps - audio_bps).max(MIN_VIDEO_BPS);
+    let audio_tracks = output_audio_tracks(info.audio.len(), mix_tracks.is_some());
+    let (audio_bps, video_bps) = bitrate_budget(total_bps, audio_tracks);
 
     // Decide what to encode before deciding how hard to work at it. Handing ffmpeg a 1440p60
     // source when the budget only stretches to 0.007 bits per pixel is both the slowest and the
@@ -240,7 +244,7 @@ async fn compress_video(
         duration,
         plan,
         mix_tracks,
-        audio_kbps: format!("{}k", (audio_bps / 1000.0) as u64),
+        audio_kbps: kbps(audio_bps),
         target_bytes,
         video_bps,
     };
@@ -269,6 +273,46 @@ async fn compress_video(
         }
         Err(EncodeError::Fatal(msg) | EncodeError::Hardware(msg)) => fail(&state, &id, msg),
     }
+}
+
+/// How many audio tracks the final pass encodes: one when they are mixed,
+/// every source track otherwise.
+fn output_audio_tracks(source_tracks: usize, mix: bool) -> usize {
+    if mix {
+        source_tracks.min(1)
+    } else {
+        source_tracks
+    }
+}
+
+/// The per-track audio bitrate and the video bitrate left over.
+///
+/// Every output audio track is encoded at the same rate, so the budget has to
+/// count the audio once per track. The base rate is scaled to how tight the
+/// budget is, then the total audio share is capped; a
+/// per-track floor keeps the rate usable, and if that floor and the video
+/// floor exceed the budget the caller's retry loop reports the target as
+/// impossible.
+fn bitrate_budget(total_bps: f64, audio_tracks: usize) -> (f64, f64) {
+    let base: f64 = if total_bps > 1_000_000.0 {
+        128_000.0
+    } else if total_bps > 400_000.0 {
+        96_000.0
+    } else {
+        64_000.0
+    };
+    if audio_tracks == 0 {
+        // Nothing will be mapped, so audio costs the video budget nothing;
+        // keep a sane -b:a for the unused encoder option.
+        return (base, total_bps.max(MIN_VIDEO_BPS));
+    }
+    let tracks = audio_tracks as f64;
+    let total_audio = (base * tracks)
+        .min(total_bps * MAX_AUDIO_SHARE)
+        .max(MIN_AUDIO_BPS_PER_TRACK * tracks);
+    let audio_bps = (total_audio / tracks).min(base);
+    let video_bps = (total_bps - audio_bps * tracks).max(MIN_VIDEO_BPS);
+    (audio_bps, video_bps)
 }
 
 /// Encodes, measures, and encodes again at a corrected bitrate while the file
@@ -420,10 +464,13 @@ fn final_pass(job: &VideoJob, encoder: &Encoder, video_bps: f64) -> Command {
         (Some(n), None) => {
             cmd.args(ffmpeg::mix_audio_args(n, MixVideo::Map));
         }
-        (None, Some(v)) => {
-            cmd.args(["-vf", v]);
+        (None, vf) => {
+            if let Some(v) = vf {
+                cmd.args(["-vf", v]);
+            }
+            // Left to itself ffmpeg keeps one audio track and drops the rest.
+            cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
         }
-        (None, None) => {}
     }
     let rate = kbps(video_bps);
     match encoder {
@@ -501,7 +548,7 @@ async fn compress_image(
     let scales = [1.0_f64, 0.75, 0.5, 0.35, 0.25];
 
     for (si, scale) in scales.iter().copied().enumerate() {
-        let attempt = |q: usize| source.with_file_name(format!("attempt-{si}-{q}.{ext}"));
+        let attempt = |q: usize| output.with_file_name(format!("attempt-{si}-{q}.{ext}"));
         let encode = |q: usize| {
             let path = attempt(q);
             let mut cmd = Command::new("ffmpeg");
@@ -679,6 +726,71 @@ mod tests {
         ));
         assert!(line.contains("-vf scale=-2:720"), "{line}");
         assert!(!line.contains("-filter_complex"), "{line}");
+        assert!(line.contains("-map 0:v:0? -map 0:a?"), "{line}");
+    }
+
+    #[test]
+    fn without_mixing_every_audio_track_is_mapped() {
+        let mut job = video_job(None, None);
+        job.audio_kbps = "96k".into();
+        let line = line(&final_pass(&job, &Encoder::X264, 1e6));
+        assert!(line.contains("-map 0:v:0? -map 0:a?"), "{line}");
+        assert!(line.contains("-c:a aac -b:a 96k"), "{line}");
+        assert!(!line.contains("-map 0 "), "{line}");
+    }
+
+    #[test]
+    fn the_audio_budget_is_counted_once_per_output_track() {
+        let total = 2_000_000.0;
+        let (one, video_one) = bitrate_budget(total, 1);
+        let (two, video_two) = bitrate_budget(total, 2);
+        assert_eq!(one, 128_000.0);
+        assert_eq!(two, 128_000.0);
+        assert_eq!(video_one, total - one);
+        assert_eq!(video_two, total - two * 2.0);
+        assert_eq!(output_audio_tracks(2, true), 1);
+        assert_eq!(output_audio_tracks(2, false), 2);
+    }
+
+    #[test]
+    fn one_track_keeps_the_established_audio_tiers() {
+        assert_eq!(
+            bitrate_budget(5_000_000.0, 1),
+            (128_000.0, 5_000_000.0 - 128_000.0)
+        );
+        assert_eq!(
+            bitrate_budget(693_000.0, 1),
+            (96_000.0, 693_000.0 - 96_000.0)
+        );
+        assert_eq!(
+            bitrate_budget(300_000.0, 1),
+            (64_000.0, 300_000.0 - 64_000.0)
+        );
+    }
+
+    #[test]
+    fn many_tracks_do_not_eat_the_whole_budget() {
+        let total = 693_000.0;
+        let (per_track, video) = bitrate_budget(total, 6);
+        assert!(per_track >= MIN_AUDIO_BPS_PER_TRACK);
+        assert!(per_track * 6.0 <= total * MAX_AUDIO_SHARE + 1.0);
+        assert!(video > MIN_VIDEO_BPS);
+        assert!((per_track * 6.0 + video - total).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_target_too_small_for_many_tracks_lands_on_the_floors() {
+        let total = 277_000.0;
+        let (per_track, video) = bitrate_budget(total, 8);
+        assert_eq!(per_track, MIN_AUDIO_BPS_PER_TRACK);
+        assert_eq!(video, MIN_VIDEO_BPS);
+        assert!(per_track * 8.0 + video > total);
+    }
+
+    #[test]
+    fn no_audio_costs_the_budget_nothing() {
+        let (_, video) = bitrate_budget(1_000_000.0, 0);
+        assert_eq!(video, 1_000_000.0);
     }
 
     /// The case that prompted this: an 8 s clip asked for 0.5 MB came back at

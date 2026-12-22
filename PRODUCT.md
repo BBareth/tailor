@@ -36,7 +36,7 @@ Success is a correct file in the browser's downloads with no thought spent on co
 - Self-hosted Docker container (linux/amd64 and arm64), reached over a trusted LAN or VPN. Default port 8080.
 - Optional VAAPI hardware encoding (Intel iGPU/Arc, AMD); the header shows "GPU encoding" when the startup test encode succeeds, and job details say `GPU` or fall back to CPU.
 - Several selected files queue up, one encode at a time by default (`MEDIA_MAX_JOBS`); downloads never wait. Deleting a job stops it.
-- Finished files download straight to the browser. Files and job records are purged after `MEDIA_RETENTION_SECS` (default one day).
+- Finished files download straight to the browser. Finished files and job records are purged `MEDIA_RETENTION_SECS` after they finish (default one day); running jobs are never expired.
 - Typical inputs include game captures (ShadowPlay, OBS multi-track) where game and microphone audio are separate tracks.
 
 ## Capabilities and Constraints

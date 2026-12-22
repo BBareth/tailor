@@ -28,6 +28,13 @@ pub enum JobStatus {
     Failed,
 }
 
+impl JobStatus {
+    /// Whether the job is over and only waiting for retention.
+    pub fn is_finished(self) -> bool {
+        matches!(self, JobStatus::Completed | JobStatus::Failed)
+    }
+}
+
 /// A single unit of work plus everything the UI needs to render it.
 #[derive(Clone, Serialize)]
 pub struct Job {
@@ -49,6 +56,10 @@ pub struct Job {
     pub created_at: i64,
 
     // --- fields not exposed to the API ---
+    /// Unix seconds when the job reached completed or failed. Retention runs
+    /// from here, so a long encode is never deleted while still working.
+    #[serde(skip)]
+    pub finished_at: Option<i64>,
     #[serde(skip)]
     pub output_path: Option<PathBuf>,
     #[serde(skip)]
@@ -62,7 +73,7 @@ pub type JobMap = Arc<Mutex<HashMap<String, Job>>>;
 pub struct AppState {
     jobs: JobMap,
     pub data_dir: PathBuf,
-    /// How long finished/abandoned files live before cleanup deletes them.
+    /// How long finished jobs and their files live after they finish.
     pub retention_secs: i64,
     /// The video encoder: the GPU when one answered at startup, else x264.
     pub accel: Arc<Accel>,
@@ -158,7 +169,11 @@ impl AppState {
     /// Apply a mutation to a job in place, if it still exists.
     pub fn update_job<F: FnOnce(&mut Job)>(&self, id: &str, f: F) {
         if let Some(job) = self.jobs().get_mut(id) {
+            let was_finished = job.status.is_finished();
             f(job);
+            if !was_finished && job.status.is_finished() {
+                job.finished_at = Some(chrono::Utc::now().timestamp());
+            }
         }
     }
 
@@ -186,11 +201,12 @@ impl AppState {
         }
     }
 
-    /// Ids of the jobs created before `cutoff` (Unix seconds).
-    pub fn created_before(&self, cutoff: i64) -> Vec<String> {
+    /// Ids of the finished jobs that finished before `cutoff` (Unix seconds).
+    /// Queued and running jobs are never returned, however old they are.
+    pub fn finished_before(&self, cutoff: i64) -> Vec<String> {
         self.jobs()
             .values()
-            .filter(|j| j.created_at < cutoff)
+            .filter(|j| j.status.is_finished() && j.finished_at.is_some_and(|t| t < cutoff))
             .map(|j| j.id.clone())
             .collect()
     }
@@ -217,6 +233,7 @@ mod tests {
             output_size: None,
             error: None,
             created_at,
+            finished_at: Some(created_at),
             output_path: None,
             dir: std::env::temp_dir().join(format!("tailor-test-{}", uuid::Uuid::new_v4())),
         }
@@ -238,9 +255,49 @@ mod tests {
         .join();
         assert!(state.jobs.is_poisoned());
 
-        assert_eq!(state.created_before(500), vec!["old".to_string()]);
+        assert_eq!(state.finished_before(500), vec!["old".to_string()]);
         assert!(state.discard("old"));
         assert!(!state.discard("old"));
         assert!(state.get_job("new").is_some());
+    }
+
+    #[test]
+    fn only_finished_jobs_expire_and_only_after_their_finish_time() {
+        let state = AppState::new(std::env::temp_dir(), 60, Accel::Software, 1);
+        let mut queued = job("queued", 10);
+        queued.status = JobStatus::Queued;
+        queued.finished_at = None;
+        let mut running = job("running", 10);
+        running.status = JobStatus::Running;
+        running.finished_at = None;
+        let mut recent = job("recent", 10);
+        recent.finished_at = Some(900);
+        let mut failed = job("failed", 20);
+        failed.status = JobStatus::Failed;
+        failed.finished_at = Some(20);
+        for j in [queued, running, recent, failed, job("old", 10)] {
+            state.insert_job(j);
+        }
+
+        let mut expired = state.finished_before(500);
+        expired.sort();
+        assert_eq!(expired, vec!["failed".to_string(), "old".to_string()]);
+    }
+
+    #[test]
+    fn finishing_a_job_records_when_it_finished() {
+        let state = AppState::new(std::env::temp_dir(), 60, Accel::Software, 1);
+        let mut queued = job("a", 10);
+        queued.status = JobStatus::Queued;
+        queued.finished_at = None;
+        state.insert_job(queued);
+
+        let before = chrono::Utc::now().timestamp();
+        state.update_job("a", |j| j.status = JobStatus::Running);
+        assert_eq!(state.get_job("a").unwrap().finished_at, None);
+        state.update_job("a", |j| j.status = JobStatus::Failed);
+        let after = chrono::Utc::now().timestamp();
+        let finished = state.get_job("a").unwrap().finished_at.unwrap();
+        assert!((before..=after).contains(&finished));
     }
 }
