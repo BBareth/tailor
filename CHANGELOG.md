@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and failed. Inputs and outputs now live in separate `input/` and `output/`
   directories with server-chosen filenames, so a request filename can no
   longer collide with the result or choose where the output is written.
+- Compress silently dropped every audio track but the first when "Merge audio
+  tracks" was off. It now keeps all of them and counts each track's bitrate
+  in the size budget, scaling the per-track rate down when there are several
+  so audio cannot consume the whole target.
 
 ## [0.2.1] - 2026-12-08
 
