@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
 ### Fixed
 
 - Converting or compressing a file whose name matched its result's name —
@@ -162,7 +164,8 @@ First public release.
   directory must be writable by that uid —
   `sudo chown -R 10001:10001 <dir>`. Named volumes need nothing.
 
-[Unreleased]: https://github.com/BBareth/tailor/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/BBareth/tailor/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/BBareth/tailor/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BBareth/tailor/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BBareth/tailor/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/BBareth/tailor/compare/v0.1.0...v0.1.1

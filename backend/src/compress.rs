@@ -27,7 +27,7 @@ const SIZE_MARGIN: f64 = 0.97;
 /// search gives up rather than a number to creep past.
 const MIN_VIDEO_BPS: f64 = 40_000.0;
 
-/// With several audio tracks, audio may take at most this share of the budget.
+/// Audio may take at most this share of the budget, however many tracks it has.
 /// Without a cap, eight 96 kbps tracks would swallow a 5 MB, 60 s target whole
 /// and leave the video nothing.
 const MAX_AUDIO_SHARE: f64 = 0.5;
@@ -279,7 +279,7 @@ async fn compress_video(
 /// every source track otherwise.
 fn output_audio_tracks(source_tracks: usize, mix: bool) -> usize {
     if mix {
-        1
+        source_tracks.min(1)
     } else {
         source_tracks
     }
@@ -289,7 +289,7 @@ fn output_audio_tracks(source_tracks: usize, mix: bool) -> usize {
 ///
 /// Every output audio track is encoded at the same rate, so the budget has to
 /// count the audio once per track. The base rate is scaled to how tight the
-/// budget is, then the total audio share is capped for multiple tracks; a
+/// budget is, then the total audio share is capped; a
 /// per-track floor keeps the rate usable, and if that floor and the video
 /// floor exceed the budget the caller's retry loop reports the target as
 /// impossible.
@@ -457,8 +457,6 @@ fn final_pass(job: &VideoJob, encoder: &Encoder, video_bps: f64) -> Command {
         Encoder::X264 => job.plan.video_filter(),
     };
     cmd.arg("-i").arg(&job.source);
-    // Without mixing, keep every audio track instead of ffmpeg's default
-    // single-stream pick, while leaving subtitles and data out as before.
     match (job.mix_tracks, vf.as_deref()) {
         (Some(n), Some(v)) => {
             cmd.args(ffmpeg::mix_audio_args(n, MixVideo::Filter(v)));
@@ -466,11 +464,11 @@ fn final_pass(job: &VideoJob, encoder: &Encoder, video_bps: f64) -> Command {
         (Some(n), None) => {
             cmd.args(ffmpeg::mix_audio_args(n, MixVideo::Map));
         }
-        (None, Some(v)) => {
-            cmd.args(["-vf", v]);
-            cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
-        }
-        (None, None) => {
+        (None, vf) => {
+            if let Some(v) = vf {
+                cmd.args(["-vf", v]);
+            }
+            // Left to itself ffmpeg keeps one audio track and drops the rest.
             cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
         }
     }
