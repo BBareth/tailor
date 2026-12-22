@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queued or running. Only finished jobs now expire, counted from when they
   finished; unfinished uploads and stray folders from earlier runs are still
   cleaned as before.
+- An encode could hang while holding the only encode slot: one non-UTF-8 line
+  from ffmpeg stopped its output being drained and filled the pipe, and
+  `ffprobe` had no timeout inside the slot. Output is now read as bytes,
+  decoded lossily and bounded per line, with carriage-return progress still
+  parsed; `ffprobe` is killed after 60 s, and the other spawned processes are
+  killed on drop too.
 
 ## [0.2.1] - 2026-12-08
 

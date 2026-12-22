@@ -78,6 +78,7 @@ pub async fn detect(mode: &str, device: &Path) -> Accel {
 
 async fn test_encode(device: &Path) -> Result<String, String> {
     let out = Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args(["-hide_banner", "-v", "verbose"])
         .args(input_args(device))
         .args([

@@ -7,9 +7,14 @@
 //! of re-encoding them.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::process::Command;
+
+/// A probe runs inside the encode slot, so a wedged ffprobe must not hold it
+/// forever; a valid file answers in well under a second.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaInfo {
@@ -57,23 +62,26 @@ struct RawFormat {
 }
 
 pub async fn probe(path: &Path) -> Option<MediaInfo> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,codec_name,height,r_frame_rate:stream_disposition=attached_pic",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,codec_name,height,r_frame_rate:stream_disposition=attached_pic",
+        "-of",
+        "json",
+    ])
+    .arg(path)
+    .kill_on_drop(true);
+    let output = run_probe(&mut cmd, PROBE_TIMEOUT).await?;
     if !output.status.success() {
         return None;
     }
     parse(&String::from_utf8_lossy(&output.stdout))
+}
+
+async fn run_probe(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()
 }
 
 pub fn parse(json: &str) -> Option<MediaInfo> {
@@ -197,5 +205,19 @@ mod tests {
     fn ffmpeg_times_parse() {
         assert_eq!(parse_ffmpeg_time("00:01:02.500000"), Some(62.5));
         assert_eq!(parse_ffmpeg_time("N/A"), None);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_probe_times_out_like_a_failed_one() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 5"]).kill_on_drop(true);
+        let started = std::time::Instant::now();
+        assert!(run_probe(&mut cmd, Duration::from_millis(100))
+            .await
+            .is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(probe(Path::new("/nonexistent/tailor-probe"))
+            .await
+            .is_none());
     }
 }
