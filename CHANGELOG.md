@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Converting or compressing a file whose name matched its result's name —
+  `source.mp4` to MP4 — wrote the output over the upload, deleted the source
+  and failed. Inputs and outputs now live in separate `input/` and `output/`
+  directories with server-chosen filenames, so a request filename can no
+  longer collide with the result or choose where the output is written.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed

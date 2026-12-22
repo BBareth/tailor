@@ -99,7 +99,7 @@ pub async fn start_compress(
         "mp4"
     };
     let output_name = format!("{stem}.compressed.{out_ext}");
-    let output_path = dir.path().join(&output_name);
+    let output_path = dir.output_path(out_ext);
 
     let job = Job {
         id: id.clone(),
@@ -501,7 +501,7 @@ async fn compress_image(
     let scales = [1.0_f64, 0.75, 0.5, 0.35, 0.25];
 
     for (si, scale) in scales.iter().copied().enumerate() {
-        let attempt = |q: usize| source.with_file_name(format!("attempt-{si}-{q}.{ext}"));
+        let attempt = |q: usize| output.with_file_name(format!("attempt-{si}-{q}.{ext}"));
         let encode = |q: usize| {
             let path = attempt(q);
             let mut cmd = Command::new("ffmpeg");

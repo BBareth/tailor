@@ -68,7 +68,7 @@ pub async fn start_transcode(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
     let output_name = format!("{stem}.{target_format}");
-    let output_path = dir.path().join(&output_name);
+    let output_path = dir.output_path(&target_format);
 
     let source_ext = extension(&original_name).unwrap_or_else(|| "?".to_string());
 

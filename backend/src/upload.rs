@@ -31,12 +31,27 @@ pub struct JobDir {
 
 impl JobDir {
     pub fn create(path: PathBuf) -> Result<Self, ApiError> {
-        fs::create_dir_all(&path).map_err(|e| internal(format!("mkdir failed: {e}")))?;
+        let setup = fs::create_dir_all(path.join("input"))
+            .and_then(|_| fs::create_dir_all(path.join("output")));
+        if let Err(e) = setup {
+            let _ = fs::remove_dir_all(&path);
+            return Err(internal(format!("mkdir failed: {e}")));
+        }
         Ok(Self { path, keep: false })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Where the uploaded source goes. The name comes from the extension
+    /// alone, inside its own directory, so it can never collide with the
+    /// result: an upload named `source.mp4` converted to MP4 used to write
+    /// over its own input and then delete it.
+    pub fn source_path(&self, ext: &str) -> PathBuf {
+        self.path.join("input").join(format!("source.{ext}"))
+    }
+
+    /// Where the finished output goes. The basename is fixed by the server:
+    /// the request's filename only ever becomes the download name.
+    pub fn output_path(&self, ext: &str) -> PathBuf {
+        self.path.join("output").join(format!("result.{ext}"))
     }
 
     /// The job exists now and owns the directory: stop guarding it.
@@ -62,11 +77,11 @@ pub struct Upload {
     pub size: u64,
 }
 
-/// Streams a file field to `source.<ext>` in `dir`.
+/// Streams a file field to `input/source.<ext>` in `dir`.
 pub async fn save_file(mut field: Field<'_>, dir: &JobDir) -> Result<Upload, ApiError> {
     let name = field.file_name().unwrap_or("upload").to_string();
     let ext = extension(&name).unwrap_or_else(|| "bin".into());
-    let path = dir.path().join(format!("source.{ext}"));
+    let path = dir.source_path(&ext);
     let mut file = tokio::fs::File::create(&path)
         .await
         .map_err(|e| internal(format!("cannot create upload file: {e}")))?;
@@ -125,8 +140,28 @@ mod tests {
         let path = scratch();
         {
             let dir = JobDir::create(path.clone()).unwrap();
-            fs::write(dir.path().join("source.mp4"), b"partial").unwrap();
+            fs::write(dir.source_path("mp4"), b"partial").unwrap();
         }
+        assert!(!path.exists());
+    }
+
+    /// An upload named `source.mp4` converted to MP4 used to resolve to the
+    /// same path as the result; the failed attempt then deleted the source.
+    #[test]
+    fn an_upload_named_like_its_result_cannot_collide_with_it() {
+        let path = scratch();
+        let dir = JobDir::create(path.clone()).unwrap();
+        let source = dir.source_path("mp4");
+        let output = dir.output_path("mp4");
+        assert_ne!(source, output);
+        assert_eq!(source, path.join("input").join("source.mp4"));
+        assert_eq!(output, path.join("output").join("result.mp4"));
+
+        fs::write(&source, b"input").unwrap();
+        fs::write(&output, b"output").unwrap();
+        fs::remove_file(&source).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"output");
+        drop(dir);
         assert!(!path.exists());
     }
 
